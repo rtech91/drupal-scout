@@ -14,7 +14,7 @@ from .output import ConsoleOutputHandler, logger
 from .workers_manager import WorkersManager
 
 if TYPE_CHECKING:
-    from .updates import UpdateReport
+    from .updates import ProgressCallback, UpdateReport
 
 
 class Application:
@@ -92,17 +92,19 @@ class Application:
 
         details = args.command == "module-status"
         try:
-            report = await self.get_update_report(
-                args.directory,
-                composer_runner=args.composer_runner,
-                composer_path=args.composer_path,
-                scope=args.update_scope,
-                include_dev=args.include_dev,
-                check_installability=True,
-                check_security=True,
-                package=args.package if details else None,
-                fallback_network=not args.no_fallback_network,
-            )
+            with self.output.update_progress(args.format == "table") as progress:
+                report = await self.get_update_report(
+                    args.directory,
+                    composer_runner=args.composer_runner,
+                    composer_path=args.composer_path,
+                    scope=args.update_scope,
+                    include_dev=args.include_dev,
+                    check_installability=True,
+                    check_security=True,
+                    package=args.package if details else None,
+                    fallback_network=not args.no_fallback_network,
+                    progress=progress,
+                )
         except (ValueError, TypeError) as exc:
             logger.error("%s", exc)
             exit(1)
@@ -133,6 +135,7 @@ class Application:
         check_security: bool = False,
         package: str | None = None,
         fallback_network: bool = True,
+        progress: "ProgressCallback | None" = None,
     ) -> "UpdateReport":
         from pathlib import Path
 
@@ -152,6 +155,7 @@ class Application:
             check_security=check_security,
             package=package,
             fallback_network=fallback_network,
+            progress=progress,
         )
 
     async def _run_targeted_scan(self, args) -> None:

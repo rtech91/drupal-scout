@@ -2,11 +2,16 @@ import io
 import logging
 import sys
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager as ContextManager
-from typing import Any
+from contextlib import contextmanager, nullcontext, suppress
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
 from rich.table import Table
+
+if TYPE_CHECKING:
+    from .updates import ProgressEvent
 
 # Initialize the central event logger
 logger = logging.getLogger("drupal_scout")
@@ -45,6 +50,10 @@ class OutputHandler(ABC):
     def supports_unicode(self) -> bool:
         """Return whether status symbols can be displayed safely."""
         return False
+
+    def update_progress(self, enabled: bool) -> ContextManager:
+        """Return an optional callback for update-report progress."""
+        return nullcontext(None)
 
     @abstractmethod
     def render_info_table(self, title: str, status_dict: dict[str, Any]):
@@ -89,6 +98,64 @@ class ConsoleOutputHandler(OutputHandler):
         except (UnicodeEncodeError, LookupError):
             return False
         return True
+
+    @contextmanager
+    def update_progress(
+        self, enabled: bool
+    ) -> Iterator[Callable[["ProgressEvent"], None] | None]:
+        from rich.progress import Progress, SpinnerColumn, TextColumn
+
+        stdout, stderr = self._get_console(), self._get_console(error=True)
+        try:
+            interactive = (
+                stdout.is_terminal
+                and stderr.is_terminal
+                and stdout.file.isatty()
+                and stderr.file.isatty()
+            )
+        except (AttributeError, OSError, ValueError):
+            interactive = False
+        if not enabled or not interactive:
+            yield None
+            return
+
+        progress = Progress(
+            SpinnerColumn(),
+            TextColumn("{task.description}"),
+            TextColumn("{task.fields[count]}"),
+            console=stderr,
+            transient=True,
+        )
+        try:
+            progress.start()
+            task = progress.add_task("Preparing project...", total=None, count="")
+        except (OSError, ValueError, RuntimeError):
+            with suppress(OSError, ValueError, RuntimeError):
+                progress.stop()
+            yield None
+            return
+
+        def emit(event: "ProgressEvent") -> None:
+            descriptions = {
+                "preparation": "Preparing project...",
+                "availability": "Checking available releases...",
+                "security": "Checking security advisories...",
+                "fallback": "Checking public release estimates...",
+                "installability": "Checking installability:",
+            }
+            count = (
+                f"{event.completed}/{event.total} completed"
+                if event.completed is not None and event.total is not None
+                else ""
+            )
+            progress.update(task, description=descriptions[event.phase], count=count)
+            progress.refresh()
+
+        try:
+            yield emit
+        finally:
+            with suppress(OSError, ValueError, RuntimeError):
+                progress.stop()
 
     def render_info_table(self, title: str, status_dict: dict[str, Any]):
         console = self._get_console(error=False)

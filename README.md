@@ -91,6 +91,9 @@ drupal-scout module-status drupal/core --composer-runner ddev
 `updates` automatically checks installability and security. Candidate-specific
 Composer dry runs can take time. `OK`/`✓` means the tested
 candidate resolved; `BLOCKED`/`✕` means a confirmed blocker; `?` means unknown.
+In an interactive terminal, both commands show transient phase progress and a
+completed/total candidate-check count. Completed checks may be blocked or
+unknown. Progress is disabled for JSON, redirected streams, and MCP.
 Advisory counts apply to locked versions; zero means no known advisories, not
 proof of safety. Use `module-status <package-or-pattern>` for a fresh, focused
 report with blocker explanations and advisories grouped by package. Short names

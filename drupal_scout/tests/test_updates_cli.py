@@ -1,12 +1,17 @@
 import json
+import os
+import select
+import subprocess
 import sys
 from argparse import ArgumentParser
 from io import StringIO
+from pathlib import Path
 
 import pytest
 
 from drupal_scout.application import Application
 from drupal_scout.output import ConsoleOutputHandler
+from drupal_scout.tests.test_output_progress import Stream
 from drupal_scout.tests.test_updates import FakeRunner, result
 
 
@@ -39,6 +44,86 @@ def test_update_parser_new_commands_and_removed_options():
     ):
         with pytest.raises(SystemExit):
             parser.parse_args(args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["updates", "module-status"])
+@pytest.mark.parametrize(
+    ("stdout_tty", "stderr_tty", "fmt", "visible"),
+    [
+        (True, True, "table", True),
+        (False, True, "table", False),
+        (True, False, "table", False),
+        (True, True, "json", False),
+    ],
+)
+async def test_progress_only_on_interactive_table(
+    update_project, monkeypatch, command, stdout_tty, stderr_tty, fmt, visible
+):
+    out, err = Stream(stdout_tty), Stream(stderr_tty)
+    runner = FakeRunner(False)
+    monkeypatch.setattr("drupal_scout.composer.ComposerRunner", lambda *a, **k: runner)
+    args = ["drupal-scout", command]
+    if command == "module-status":
+        args.append("core")
+    args.extend(["-d", str(update_project), "-f", fmt])
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as exc:
+        await Application(ConsoleOutputHandler(out_stream=out, err_stream=err)).run()
+    assert exc.value.code == 1
+    assert ("Preparing project" in err.getvalue()) is visible
+    assert "Preparing project" not in out.getvalue()
+    if fmt == "json":
+        assert json.loads(out.getvalue())["status"] == "incomplete"
+        assert err.getvalue() == ""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX pseudo-terminal test")
+@pytest.mark.parametrize("command", ["updates", "module-status"])
+def test_real_terminal_displays_and_clears_progress(update_project, command):
+    import pty
+
+    root = Path(__file__).resolve().parents[2]
+    master, slave = pty.openpty()
+    args = [sys.executable, str(root / "bin" / "drupal-scout"), command]
+    if command == "module-status":
+        args.append("core")
+    args.extend(
+        ["-d", str(update_project), "--composer-path", "/nonexistent/scout-composer"]
+    )
+    process = subprocess.Popen(
+        args,
+        cwd=root,
+        stdout=slave,
+        stderr=slave,
+        env={**os.environ, "PYTHONPATH": str(root), "TERM": "xterm"},
+    )
+    os.close(slave)
+    chunks = []
+    try:
+        while True:
+            ready, _, _ = select.select([master], [], [], 10)
+            assert ready, "CLI did not complete in time"
+            try:
+                data = os.read(master, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        assert process.wait(timeout=10) == 1
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+    output = b"".join(chunks).decode("utf-8", errors="replace")
+    assert "Preparing project" in output
+    assert "\x1b[2K" in output
+    assert "Drupal Scout update report" in output
+    assert output.index("Preparing project") < output.index(
+        "Drupal Scout update report"
+    )
 
 
 @pytest.mark.asyncio

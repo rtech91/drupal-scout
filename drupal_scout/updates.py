@@ -3,14 +3,28 @@
 import asyncio
 import json
 import re
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NotRequired, Protocol, TypedDict
+from typing import Any, Literal, NotRequired, Protocol, TypedDict
 
 from packaging.version import InvalidVersion, Version
 
 from .composer import ProcessResult
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    phase: Literal[
+        "preparation", "availability", "security", "fallback", "installability"
+    ]
+    completed: int | None = None
+    total: int | None = None
+
+
+ProgressCallback = Callable[[ProgressEvent], None]
 
 
 class Availability(TypedDict):
@@ -381,7 +395,14 @@ async def build_report(
     check_security: bool = False,
     package: str | None = None,
     fallback_network: bool = True,
+    progress: ProgressCallback | None = None,
 ) -> UpdateReport:
+    def notify(event: ProgressEvent) -> None:
+        if progress is not None:
+            with suppress(Exception):
+                progress(event)
+
+    notify(ProgressEvent("preparation"))
     inventory = await asyncio.to_thread(load_inventory, directory, include_dev)
     selected = [
         item
@@ -462,6 +483,7 @@ async def build_report(
     lookup: dict[str, Any] = {}
     lookup_error = reason
     if available:
+        notify(ProgressEvent("availability"))
         platform = await runner.run("show", "--platform", "--format=json")
         platform_data = _json_object(platform.stdout)
         if (
@@ -618,6 +640,7 @@ async def build_report(
     ):
         from .public_releases import public_estimates
 
+        notify(ProgressEvent("fallback"))
         project = await asyncio.to_thread(_read_object, directory / "composer.json")
         lock = await asyncio.to_thread(_read_object, directory / "composer.lock")
         estimates = await public_estimates(
@@ -641,6 +664,7 @@ async def build_report(
             else "Security audit failed or returned incomplete data"
         )
         if available:
+            notify(ProgressEvent("security"))
             args = ["audit", "--locked", "--format=json"]
             if not include_dev:
                 args.append("--no-dev")
@@ -693,8 +717,17 @@ async def build_report(
 
     if check_installability:
         semaphore = asyncio.Semaphore(4)
+        total_candidates = sum(
+            row["availability"]["status"] == "update"
+            and row["availability"]["available_version"] is not None
+            for row in rows
+        )
+        completed_candidates = 0
+        if total_candidates:
+            notify(ProgressEvent("installability", 0, total_candidates))
 
         async def assess(item: LockedPackage, row: PackageResult) -> None:
+            nonlocal completed_candidates
             availability = row["availability"]
             if availability["status"] == "unknown":
                 row["installability"] = _assessment("unknown", availability["reason"])
@@ -705,6 +738,12 @@ async def build_report(
                     if candidate is not None:
                         row["installability"] = await _check_candidate(
                             runner, item, candidate, include_dev
+                        )
+                        completed_candidates += 1
+                        notify(
+                            ProgressEvent(
+                                "installability", completed_candidates, total_candidates
+                            )
                         )
 
         await asyncio.gather(*(assess(item, row) for item, row in zip(selected, rows)))
