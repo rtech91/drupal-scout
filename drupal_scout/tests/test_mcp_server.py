@@ -6,9 +6,11 @@ without needing a running MCP server. Uses pytest-asyncio, aioresponses,
 and temporary directories following the project's existing test patterns.
 """
 
+import asyncio
 import json
 import sys
 import tempfile
+import threading
 from io import StringIO
 from os import mkdir
 from os.path import join
@@ -51,8 +53,10 @@ async def test_get_diagnostic_info_basic():
     """Verify diagnostic check returns expected JSON structure."""
     with tempfile.TemporaryDirectory() as temp_dir:
         # Create composer.json
-        with open(join(temp_dir, "composer.json"), "w") as f:
-            json.dump({"require": {"drupal/core": "^10.0"}}, f)
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.json")).write_text,
+            json.dumps({"require": {"drupal/core": "^10.0"}}),
+        )
 
         with patch("drupal_scout.mcp_server.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock()  # jq found
@@ -80,13 +84,42 @@ async def test_get_diagnostic_info_jq_missing():
 
 
 @pytest.mark.asyncio
+async def test_diagnostic_jq_probe_runs_off_event_loop(tmp_path):
+    main_thread = threading.get_ident()
+    probe_threads = []
+
+    def run_probe(*args, **kwargs):
+        probe_threads.append(threading.get_ident())
+
+    with patch("drupal_scout.mcp_server.subprocess.run", side_effect=run_probe):
+        result = await get_diagnostic_info(directory=str(tmp_path))
+
+    assert result["jq_status"] == "FOUND and FUNCTIONAL"
+    assert len(probe_threads) == 1
+    assert probe_threads[0] != main_thread
+
+
+@pytest.mark.asyncio
+async def test_diagnostic_handles_invalid_core_metadata(tmp_path):
+    await asyncio.to_thread((tmp_path / "composer.json").write_text, '{"require":{}}')
+    await asyncio.to_thread((tmp_path / "composer.lock").write_text, "{invalid")
+    with patch("drupal_scout.mcp_server.subprocess.run"):
+        result = await get_diagnostic_info(directory=str(tmp_path))
+    assert result["drupal_core_version"] is None
+
+
+@pytest.mark.asyncio
 async def test_get_diagnostic_info_with_lock_and_core():
     """Verify core version detection from composer.lock."""
     with tempfile.TemporaryDirectory() as temp_dir:
-        with open(join(temp_dir, "composer.json"), "w") as f:
-            json.dump({"require": {"drupal/core": "^10.0"}}, f)
-        with open(join(temp_dir, "composer.lock"), "w") as f:
-            json.dump({"packages": [{"name": "drupal/core", "version": "10.2.0"}]}, f)
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.json")).write_text,
+            json.dumps({"require": {"drupal/core": "^10.0"}}),
+        )
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.lock")).write_text,
+            json.dumps({"packages": [{"name": "drupal/core", "version": "10.2.0"}]}),
+        )
 
         with patch("drupal_scout.mcp_server.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock()
@@ -178,8 +211,10 @@ async def test_perform_full_project_scan_no_composer_json():
 async def test_perform_full_project_scan_composer_v1():
     """Full scan returns error for Composer v1 projects."""
     with tempfile.TemporaryDirectory() as temp_dir:
-        with open(join(temp_dir, "composer.json"), "w") as f:
-            json.dump({"require": {"drupal/core": "^9"}}, f)
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.json")).write_text,
+            json.dumps({"require": {"drupal/core": "^9"}}),
+        )
         # No vendor/composer/platform_check.php = Composer v1
         result = await perform_full_project_scan(directory=temp_dir)
     assert "error" in result
@@ -208,14 +243,16 @@ async def test_perform_full_project_scan_no_modules():
 @pytest.mark.asyncio
 async def test_scan_specific_modules_with_core():
     """Targeted scan with explicit core version."""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        with patch("drupal_scout.mcp_server.WorkersManager") as MockWM:
-            MockWM.return_value.run = AsyncMock()
-            result = await scan_specific_modules(
-                modules=["drupal/webform"],
-                core="10.0.0",
-                directory=temp_dir,
-            )
+    with (
+        tempfile.TemporaryDirectory() as temp_dir,
+        patch("drupal_scout.mcp_server.WorkersManager") as MockWM,
+    ):
+        MockWM.return_value.run = AsyncMock()
+        result = await scan_specific_modules(
+            modules=["drupal/webform"],
+            core="10.0.0",
+            directory=temp_dir,
+        )
 
     assert "error" not in result
     assert result["drupal_core_version"] == "10.0.0"
@@ -228,16 +265,17 @@ async def test_scan_specific_modules_with_core():
 async def test_scan_specific_modules_auto_detect_core():
     """Targeted scan auto-detects core version from composer.lock."""
     with tempfile.TemporaryDirectory() as temp_dir:
-        with open(join(temp_dir, "composer.lock"), "w") as f:
-            json.dump(
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.lock")).write_text,
+            json.dumps(
                 {
                     "packages": [
                         {"name": "drupal/core", "version": "10.1.0"},
                         {"name": "drupal/webform", "version": "6.2.0"},
                     ]
-                },
-                f,
-            )
+                }
+            ),
+        )
 
         with patch("drupal_scout.mcp_server.WorkersManager") as MockWM:
             MockWM.return_value.run = AsyncMock()
@@ -267,14 +305,16 @@ async def test_scan_specific_modules_no_core_no_files():
 @pytest.mark.asyncio
 async def test_scan_specific_modules_multiple():
     """Targeted scan handles multiple modules."""
-    with tempfile.TemporaryDirectory() as temp_dir:
-        with patch("drupal_scout.mcp_server.WorkersManager") as MockWM:
-            MockWM.return_value.run = AsyncMock()
-            result = await scan_specific_modules(
-                modules=["drupal/webform", "drupal/ctools"],
-                core="10.0.0",
-                directory=temp_dir,
-            )
+    with (
+        tempfile.TemporaryDirectory() as temp_dir,
+        patch("drupal_scout.mcp_server.WorkersManager") as MockWM,
+    ):
+        MockWM.return_value.run = AsyncMock()
+        result = await scan_specific_modules(
+            modules=["drupal/webform", "drupal/ctools"],
+            core="10.0.0",
+            directory=temp_dir,
+        )
 
     assert len(result["modules"]) == 2
     names = {m["name"] for m in result["modules"]}
@@ -285,28 +325,31 @@ async def test_scan_specific_modules_multiple():
 async def test_scan_specific_modules_lock_auto_detect():
     """Verify lock_file_used reflects actual file presence."""
     # Case 1: No lock file
-    with tempfile.TemporaryDirectory() as temp_dir:
-        with patch("drupal_scout.mcp_server.WorkersManager") as MockWM:
-            MockWM.return_value.run = AsyncMock()
-            result = await scan_specific_modules(
-                modules=["drupal/webform"],
-                core="10.0.0",
-                directory=temp_dir,
-            )
+    with (
+        tempfile.TemporaryDirectory() as temp_dir,
+        patch("drupal_scout.mcp_server.WorkersManager") as MockWM,
+    ):
+        MockWM.return_value.run = AsyncMock()
+        result = await scan_specific_modules(
+            modules=["drupal/webform"],
+            core="10.0.0",
+            directory=temp_dir,
+        )
     assert result["lock_file_used"] is False
 
     # Case 2: With lock file
     with tempfile.TemporaryDirectory() as temp_dir:
-        with open(join(temp_dir, "composer.lock"), "w") as f:
-            json.dump(
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.lock")).write_text,
+            json.dumps(
                 {
                     "packages": [
                         {"name": "drupal/core", "version": "10.0.0"},
                         {"name": "drupal/webform", "version": "6.0.0"},
                     ]
-                },
-                f,
-            )
+                }
+            ),
+        )
         with patch("drupal_scout.mcp_server.WorkersManager") as MockWM:
             MockWM.return_value.run = AsyncMock()
             result = await scan_specific_modules(
@@ -391,16 +434,18 @@ async def test_generate_composer_upgrade_json_does_not_write_to_disk():
         _make_composer2_project(temp_dir, composer_data, lock_data)
 
         # Read original content
-        with open(join(temp_dir, "composer.json"), "r") as f:
-            original_content = f.read()
+        original_content = await asyncio.to_thread(
+            Path(join(temp_dir, "composer.json")).read_text
+        )
 
         with patch("drupal_scout.mcp_server.WorkersManager") as MockWM:
             MockWM.return_value.run = AsyncMock()
             await generate_composer_upgrade_json(directory=temp_dir)
 
         # Verify file was NOT modified
-        with open(join(temp_dir, "composer.json"), "r") as f:
-            after_content = f.read()
+        after_content = await asyncio.to_thread(
+            Path(join(temp_dir, "composer.json")).read_text
+        )
 
         assert original_content == after_content
 
@@ -419,8 +464,10 @@ async def test_output_purity_no_stdout_leakage():
 
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
-            with open(join(temp_dir, "composer.json"), "w") as f:
-                json.dump({"require": {"drupal/core": "^10.0"}}, f)
+            await asyncio.to_thread(
+                Path(join(temp_dir, "composer.json")).write_text,
+                json.dumps({"require": {"drupal/core": "^10.0"}}),
+            )
 
             with patch("drupal_scout.mcp_server.subprocess.run") as mock_run:
                 mock_run.return_value = MagicMock()
@@ -461,8 +508,15 @@ async def test_scan_specific_modules_deep_scan_true(
     mod_dir = project_dir / "web" / "modules" / "contrib" / "webform"
     mod_dir.mkdir(parents=True, exist_ok=True)
     (mod_dir / "webform.module").write_text("<?php\n")
-    subprocess.run(["git", "add", "."], cwd=project_dir, check=True)
-    subprocess.run(["git", "commit", "-m", "Add webform"], cwd=project_dir, check=True)
+    await asyncio.to_thread(
+        subprocess.run, ["git", "add", "."], cwd=project_dir, check=True
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "commit", "-m", "Add webform"],
+        cwd=project_dir,
+        check=True,
+    )
 
     with patch("drupal_scout.mcp_server.WorkersManager") as MockWM:
         MockWM.return_value.run = AsyncMock()
@@ -561,8 +615,15 @@ async def test_perform_full_project_scan_deep_scan(
     mod_dir = project_dir / "web" / "modules" / "contrib" / "webform"
     mod_dir.mkdir(parents=True, exist_ok=True)
     (mod_dir / "webform.module").write_text("<?php\n")
-    subprocess.run(["git", "add", "."], cwd=project_dir, check=True)
-    subprocess.run(["git", "commit", "-m", "Add webform"], cwd=project_dir, check=True)
+    await asyncio.to_thread(
+        subprocess.run, ["git", "add", "."], cwd=project_dir, check=True
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "commit", "-m", "Add webform"],
+        cwd=project_dir,
+        check=True,
+    )
 
     with patch("drupal_scout.mcp_server.WorkersManager") as MockWM:
         MockWM.return_value.run = AsyncMock()

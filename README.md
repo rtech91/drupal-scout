@@ -55,7 +55,7 @@ drupal-scout --core 11.0.0 --modules drupal/webform
 ## Usage/Examples
 
 ```bash
-drupal-scout [-h] [-v] [-d DIRECTORY] [-n] [-l LIMIT] [-f {table,json,suggest}] [-s] [-c CORE] [-m MODULES [MODULES ...]] {info} ...
+drupal-scout [-h] [-v] [-d DIRECTORY] [-n] [-l LIMIT] [-f {table,json,suggest}] [-s] [-c CORE] [-m MODULES [MODULES ...]] {info,updates,module-status} ...
 ```
 
 ### Arguments
@@ -75,6 +75,53 @@ drupal-scout [-h] [-v] [-d DIRECTORY] [-n] [-l LIMIT] [-f {table,json,suggest}] 
 ### Subcommands
 
 - `info`: Show diagnostic information about the tool, `jq` availability, and the current Drupal environment.
+- `updates`: Report locked Drupal core, module, and theme package updates:
+
+```bash
+drupal-scout updates
+drupal-scout updates --core
+drupal-scout updates --modules
+drupal-scout updates --composer-runner ddev --format json
+drupal-scout updates --composer-path /path/to/composer
+drupal-scout module-status paragraphs
+drupal-scout module-status 'drupal/para*'
+drupal-scout module-status drupal/core --composer-runner ddev
+```
+
+`updates` automatically checks installability and security. Candidate-specific
+Composer dry runs can take time. `OK`/`✓` means the tested
+candidate resolved; `BLOCKED`/`✕` means a confirmed blocker; `?` means unknown.
+Advisory counts apply to locked versions; zero means no known advisories, not
+proof of safety. Use `module-status <package-or-pattern>` for a fresh, focused
+report with blocker explanations and advisories grouped by package. Short names
+resolve under `drupal/`; quote `*` patterns to prevent shell expansion.
+JSON retains full details.
+MCP clients can use `get_update_details` for the same focused report.
+`module-status` replaces `update-details`; `--full`, `--check-installability`,
+and `--check-security` are no longer accepted by `updates`.
+
+By default, the report excludes development-only dependencies. Add `--include-dev`
+to include them. Auto selection uses DDEV for DDEV projects, or host Composer
+otherwise; `--composer-runner host` or `ddev` overrides this. DDEV must already be
+running. DDEV checks require a local Docker bind mount and GNU `timeout` in the
+web container; they bypass DDEV command hooks and sync flushing. Composer 2.4+
+is required for authoritative checks. If the selected runner cannot be used, the
+command shows an incomplete inventory and exits nonzero; it never silently switches
+environments or starts DDEV.
+
+For a verified stopped DDEV project, Scout may query public Drupal.org metadata
+for packages whose official source is unambiguous. These results are labeled
+estimates, not Composer candidates, and do not establish installability or security.
+The query discloses package names and your IP address to Drupal.org. Use
+`--no-fallback-network` to disable these lookups; it does not disable Composer's
+own network access. Private, custom, and ambiguous sources remain unknown.
+
+Versions describe `composer.lock`, not necessarily the deployed or enabled site.
+Installability is a dry-run result for a particular scenario, not a deployment
+guarantee; security findings cover known advisories for locked packages and do
+not prove safety. Manually installed extensions and Drupal's own support and
+update status are not checked. Composer may contact configured repositories,
+use caches, and execute plugins even during checks; use trusted projects only.
 
 ### MCP Server Usage
 

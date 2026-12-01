@@ -1,0 +1,430 @@
+import json
+import re
+from io import StringIO
+from types import SimpleNamespace
+
+import pytest
+from rich.console import Console
+
+from drupal_scout.formatters.updateformatter import format_json, format_table
+from drupal_scout.output import ConsoleOutputHandler
+from drupal_scout.tests.test_updates import FakeRunner, result
+from drupal_scout.updates import build_report
+
+
+@pytest.mark.asyncio
+async def test_table_and_json_expose_same_fallback_status(update_project):
+    report = await build_report(
+        update_project, FakeRunner(False), check_security=True, scope="modules"
+    )
+    output = StringIO()
+    Console(file=output, width=160).print(format_table(report))
+    parsed = json.loads(format_json(report))
+    text = output.getvalue()
+    assert parsed["status"] == "incomplete"
+    assert "incomplete" in text
+    for package in parsed["results"]:
+        assert package["name"] in text
+        assert package["locked_version"] in text
+        assert "?" in text
+    assert "Lockfile-only fallback" in text
+
+
+@pytest.mark.asyncio
+async def test_table_identifies_completed_category_without_updates(update_project):
+    payload = {
+        "locked": [
+            {"name": "drupal/example", "version": "1.0.0", "latest": "1.0.0"},
+            {"name": "custom/theme", "version": "2.0.0", "latest": "2.0.0"},
+        ]
+    }
+    report = await build_report(
+        update_project,
+        FakeRunner(responses={"outdated": result(json.dumps(payload))}),
+        scope="modules",
+    )
+    output = StringIO()
+    Console(file=output, width=160).print(format_table(report))
+    assert "modules: no updates found" in output.getvalue()
+    assert "themes: no updates found" in output.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("installability", "security"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+@pytest.mark.asyncio
+async def test_optional_columns_follow_requested_checks(
+    update_project, installability, security
+):
+    report = await build_report(
+        update_project,
+        FakeRunner(False),
+        check_installability=installability,
+        check_security=security,
+    )
+    report["context"]["checked_at"] = "2026-11-30T22:00:12.123456+02:00"
+    original_json = format_json(report)
+    output = StringIO()
+    Console(file=output, width=200).print(
+        format_table(
+            report,
+            check_installability=installability,
+            check_security=security,
+        )
+    )
+    text = output.getvalue()
+    assert ("Installability" in text) is installability
+    assert ("Advisories" in text) is security
+    assert "Checked: 2026-11-30 22:00 +0200" in text
+    assert format_json(report) == original_json
+
+
+@pytest.mark.asyncio
+async def test_requested_columns_appear_with_no_extension_rows(update_project):
+    report = await build_report(update_project, FakeRunner(False))
+    report["results"] = []
+    output = StringIO()
+    Console(file=output, width=200).print(
+        format_table(report, check_installability=True, check_security=True)
+    )
+    assert "Installability" in output.getvalue()
+    assert "Advisories" in output.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_security_details_identify_core_member_and_locked_version(update_project):
+    audit = {
+        "advisories": {
+            "drupal/core-recommended": [
+                {
+                    "advisoryId": "A-CORE",
+                    "title": "Issue",
+                    "link": "https://example.org/a",
+                }
+            ]
+        }
+    }
+    report = await build_report(
+        update_project,
+        FakeRunner(
+            responses={
+                "outdated": result('{"locked": []}'),
+                "audit": result(json.dumps(audit), code=1),
+            }
+        ),
+        scope="core",
+        check_security=True,
+    )
+    output = StringIO()
+    Console(file=output, width=200).print(format_table(report, check_security=True))
+    text = output.getvalue()
+    assert "Known security advisories affecting locked version 10.3.0" in text
+    assert "drupal/core-recommended" in text
+    assert "core group drupal/core" in text
+    assert "A-CORE" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compact", [True, False])
+async def test_common_fallback_reason_is_shown_once(update_project, compact):
+    report = await build_report(
+        update_project,
+        FakeRunner(False),
+        check_installability=True,
+        check_security=True,
+    )
+    output = StringIO()
+    Console(file=output, width=200).print(format_table(report, compact=compact))
+    text = output.getvalue()
+    assert text.count("Composer unavailable") == 1
+    assert "Lockfile-only fallback:" in text
+    assert "Report: incomplete" in text
+    assert all(row["availability"]["status"] == "unknown" for row in report["results"])
+
+
+@pytest.mark.asyncio
+async def test_shared_nonfallback_reason_is_grouped_with_affected_checks(
+    update_project,
+):
+    report = await build_report(
+        update_project,
+        FakeRunner(False),
+        check_installability=True,
+        check_security=True,
+    )
+    report["warnings"] = []
+    report["results"][0]["availability"]["reason"] = "Repository unavailable"
+    report["results"][1]["security"]["reason"] = "Repository unavailable"
+    output = StringIO()
+    Console(file=output, width=200).print(format_table(report, compact=False))
+    text = output.getvalue()
+    assert text.count("Repository unavailable") == 1
+    assert "drupal/core (availability)" in text
+    assert "drupal/example (security)" in text
+
+
+@pytest.mark.asyncio
+async def test_advisories_are_concisely_grouped_and_json_unchanged(update_project):
+    report = await build_report(update_project, FakeRunner(False), package="core")
+    row = report["results"][0]
+    row["security"]["advisories"] = [
+        {
+            "package": "drupal/core",
+            "id": f"SA-CORE-2026-00{number}",
+            "title": f"Drupal core - Critical - Issue {number} - SA-CORE-2026-00{number}",
+            "url": f"https://example.org/{number}",
+            "severity": "Critical",
+        }
+        for number in (1, 2)
+    ]
+    before = format_json(report)
+    output = StringIO()
+    Console(file=output, width=200).print(format_table(report, compact=False))
+    text = output.getvalue()
+    assert (
+        text.count(
+            "Known security advisories affecting locked version 10.3.0 (drupal/core):"
+        )
+        == 1
+    )
+    assert text.count("SA-CORE-2026-001") == 1
+    assert text.count("SA-CORE-2026-002") == 1
+    assert "Critical - Issue 1" in text and "https://example.org/1" in text
+    assert format_json(report) == before
+
+
+@pytest.mark.asyncio
+async def test_advisory_missing_identifier_retains_severity_and_link(update_project):
+    report = await build_report(update_project, FakeRunner(False), package="core")
+    report["results"][0]["security"]["advisories"] = [
+        {
+            "package": "drupal/core-recommended",
+            "id": None,
+            "title": None,
+            "url": "https://example.org/advisory",
+            "severity": "high",
+        }
+    ]
+    output = StringIO()
+    Console(file=output, width=200).print(format_table(report, compact=False))
+    text = output.getvalue()
+    assert (
+        "locked version 10.3.0 (drupal/core-recommended; core group drupal/core)"
+        in text
+    )
+    assert "Advisory: high | https://example.org/advisory" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "installability",
+        "security",
+        "count",
+        "symbols",
+        "expected_install",
+        "expected_security",
+    ),
+    [
+        ("installable", "none_found", 0, True, "✓", "0"),
+        ("blocked", "advisories_found", 2, True, "✕", "2"),
+        ("not_checked", "none_found", 0, False, "-", "0"),
+        ("installable", "unknown", 1, False, "OK", "? (1 found)"),
+        ("unknown", "unknown", 0, False, "?", "?"),
+    ],
+)
+async def test_detail_table_uses_status_symbols_and_advisory_counts(
+    update_project,
+    installability,
+    security,
+    count,
+    symbols,
+    expected_install,
+    expected_security,
+):
+    report = await build_report(
+        update_project,
+        FakeRunner(False),
+        package="core",
+        check_installability=True,
+        check_security=True,
+    )
+    row = report["results"][0]
+    row["installability"]["status"] = installability
+    row["security"]["status"] = security
+    row["security"]["advisories"] = [
+        {
+            "package": row["name"],
+            "id": f"A-{n}",
+            "title": "Issue",
+            "url": None,
+            "severity": None,
+        }
+        for n in range(count)
+    ]
+    before = format_json(report)
+    output = StringIO()
+    Console(file=output, width=240).print(
+        format_table(report, compact=False, use_symbols=symbols)
+    )
+    line = next(
+        line for line in output.getvalue().splitlines() if "│ drupal/core " in line
+    )
+    cells = [cell.strip() for cell in line.split("│")[1:-1]]
+    assert cells[-2:] == [expected_install, expected_security]
+    assert bool(re.search(r"\bA-0\b", output.getvalue())) is bool(count)
+    assert format_json(report) == before
+
+
+@pytest.mark.asyncio
+async def test_compact_report_uses_symbols_counts_and_unknown(update_project):
+    report = await build_report(
+        update_project,
+        FakeRunner(False),
+        check_installability=True,
+        check_security=True,
+    )
+    row = report["results"][0]
+    row["installability"]["status"] = "installable"
+    row["security"]["status"] = "none_found"
+    report["results"][1]["installability"]["status"] = "blocked"
+    output = StringIO()
+    Console(file=output, width=160).print(
+        format_table(
+            report,
+            check_installability=True,
+            check_security=True,
+            compact=True,
+            use_symbols=True,
+        )
+    )
+    text = output.getvalue()
+    assert "✓" in text and "✕" in text
+    assert "?" in text
+    assert "Advisories" in text
+    assert "module-status <package>" in text
+
+
+@pytest.mark.asyncio
+async def test_compact_partial_audit_does_not_show_zero(update_project):
+    report = await build_report(
+        update_project, FakeRunner(False), check_security=True, scope="modules"
+    )
+    row = report["results"][0]
+    row["security"]["advisories"] = [
+        {
+            "package": row["name"],
+            "id": "A-1",
+            "title": None,
+            "url": None,
+            "severity": None,
+        }
+    ]
+    output = StringIO()
+    Console(file=output, width=160).print(
+        format_table(report, check_security=True, compact=True)
+    )
+    assert "? (1 found)" in output.getvalue()
+    assert "A-1" not in output.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_header_omits_routine_prose_and_preserves_errors(update_project):
+    report = await build_report(
+        update_project,
+        FakeRunner(False),
+        check_installability=True,
+        check_security=True,
+    )
+    output = StringIO()
+    Console(file=output, width=200).print(format_table(report, compact=True))
+    text = output.getvalue()
+    header = text.split("╭", 1)[0]
+    for label in (
+        "Project:",
+        "Checked:",
+        "Runner:",
+        "Scope:",
+        "Dev:",
+        "Composer:",
+        "Lock freshness:",
+    ):
+        assert label in header
+    assert "Report:" not in header
+    for sentence in (
+        "Source:",
+        "Installability scenario:",
+        "Security advisories apply",
+        "Drupal recommendation and support status",
+        "DDEV checks bypass",
+    ):
+        assert sentence not in text
+    assert "Composer unavailable" in text
+    assert "advisories: ?" in text
+    assert "advisories: 0" not in text
+
+
+@pytest.mark.asyncio
+async def test_public_estimate_is_labeled_without_changing_availability(update_project):
+    report = await build_report(
+        update_project,
+        FakeRunner(False),
+        check_installability=True,
+        check_security=True,
+    )
+    row = report["results"][0]
+    row["approximate_release"] = {"version": "11.1.0", "source": "packages.drupal.org"}
+    output = StringIO()
+    Console(file=output, width=200).print(format_table(report, compact=True))
+    text = output.getvalue()
+    assert "estimate 11.1.0" in text
+    assert "packages.drupal.org" in text
+    assert row["availability"]["status"] == "unknown"
+    assert report["status"] == "incomplete"
+
+
+@pytest.mark.asyncio
+async def test_detail_findings_are_grouped_by_package(update_project):
+    report = await build_report(
+        update_project,
+        FakeRunner(False),
+        package="drupal/*",
+        check_installability=True,
+        check_security=True,
+    )
+    for row, advisory_id in zip(report["results"], ("CORE-1", "MODULE-1")):
+        row["security"]["advisories"] = [
+            {
+                "package": row["name"],
+                "id": advisory_id,
+                "title": "Issue",
+                "url": None,
+                "severity": None,
+            }
+        ]
+        row["installability"]["status"] = "blocked"
+        row["installability"]["reason"] = f"conflict for {row['name']}"
+    output = StringIO()
+    Console(file=output, width=200).print(format_table(report, compact=False))
+    text = output.getvalue()
+    core_heading = text.index("drupal/core:\n")
+    module_heading = text.index("drupal/example:\n")
+    assert core_heading < text.index("CORE-1") < module_heading < text.index("MODULE-1")
+    assert core_heading < text.index("conflict for drupal/core") < module_heading
+    assert text.index("conflict for drupal/example") > module_heading
+
+
+@pytest.mark.parametrize(
+    ("terminal", "encoding", "expected"),
+    [(True, "utf-8", True), (True, "ascii", False), (False, "utf-8", False)],
+)
+def test_unicode_symbols_require_compatible_terminal(
+    monkeypatch, terminal, encoding, expected
+):
+    output = ConsoleOutputHandler()
+    console = SimpleNamespace(
+        is_terminal=terminal, file=SimpleNamespace(encoding=encoding)
+    )
+    monkeypatch.setattr(output, "_get_console", lambda: console)
+    assert output.supports_unicode() is expected

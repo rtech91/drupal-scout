@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 from drupal_scout.module import AuditStatus, Module, ModuleDeepScan
+from drupal_scout.output import logger
 
 
 def resolve_composer_patches(
@@ -56,8 +57,8 @@ def resolve_composer_patches(
                     and custom_patches_file not in patches_file_names
                 ):
                     patches_file_names.insert(0, custom_patches_file)
-        except Exception:
-            pass
+        except (OSError, UnicodeError, ValueError, TypeError) as exc:
+            logger.debug("Unable to read Composer patches: %s", exc)
 
     for pf_name in patches_file_names:
         p_file_path = project_path / pf_name
@@ -68,8 +69,8 @@ def resolve_composer_patches(
                     patches_obj = p_data.get("patches", p_data)
                     if isinstance(patches_obj, dict):
                         _parse_patch_dict(patches_obj)
-            except Exception:
-                pass
+            except (OSError, UnicodeError, ValueError, TypeError) as exc:
+                logger.debug("Unable to read patch file %s: %s", p_file_path, exc)
 
     return patches_by_pkg
 
@@ -92,7 +93,7 @@ def resolve_module_path(
 
     try:
         data = json.loads(installed_json_path.read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, UnicodeError, ValueError) as exc:
         return (
             None,
             f"Failed to parse Composer metadata in {installed_json_path}: {exc}",
@@ -194,7 +195,7 @@ def perform_deep_scan(
             audit.history_reason = "Not a Git repository"
             return audit
         git_root = Path(git_root_proc.stdout.strip()).resolve()
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         audit.index_status = AuditStatus.UNAVAILABLE
         audit.history_status = AuditStatus.UNAVAILABLE
         audit.index_reason = f"Failed to check Git repository: {exc}"
@@ -232,7 +233,7 @@ def perform_deep_scan(
                 audit.index_status = AuditStatus.FOUND
             else:
                 audit.index_status = AuditStatus.CLEAR
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         audit.index_status = AuditStatus.UNAVAILABLE
         audit.index_reason = f"Failed to check Git index: {exc}"
 
@@ -251,8 +252,8 @@ def perform_deep_scan(
             and shallow_proc.stdout.strip().lower() == "true"
         ):
             is_shallow = True
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        logger.debug("Unable to determine shallow Git status: %s", exc)
 
     # 3. Git History Check
     try:
@@ -287,7 +288,7 @@ def perform_deep_scan(
                     )
                 else:
                     audit.history_status = AuditStatus.CLEAR
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         audit.history_status = AuditStatus.UNAVAILABLE
         audit.history_reason = f"Failed to check Git history: {exc}"
 

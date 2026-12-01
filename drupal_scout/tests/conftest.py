@@ -27,6 +27,39 @@ from pathlib import Path
 
 
 @pytest.fixture
+def update_project(tmp_path: Path) -> Path:
+    """Create a small lock-based Drupal project for update-report tests."""
+    (tmp_path / "composer.json").write_text(
+        json.dumps(
+            {
+                "require": {
+                    "drupal/core-recommended": "^10",
+                    "drupal/example": "^1",
+                },
+                "require-dev": {"custom/dev": "^1"},
+            }
+        )
+    )
+    packages = [
+        {"name": "drupal/core", "version": "10.3.0", "type": "drupal-core"},
+        {"name": "drupal/core-recommended", "version": "10.3.0", "type": "metapackage"},
+        {"name": "drupal/example", "version": "1.0.0", "type": "drupal-module"},
+        {"name": "custom/theme", "version": "2.0.0", "type": "drupal-theme"},
+    ]
+    (tmp_path / "composer.lock").write_text(
+        json.dumps(
+            {
+                "packages": packages,
+                "packages-dev": [
+                    {"name": "custom/dev", "version": "1.0.0", "type": "drupal-module"}
+                ],
+            }
+        )
+    )
+    return tmp_path
+
+
+@pytest.fixture
 def make_composer_project(tmp_path):
     """Factory fixture to create a mock Composer project with installed.json and optional patches."""
 

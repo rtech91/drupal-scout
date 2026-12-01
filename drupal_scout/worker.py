@@ -263,7 +263,7 @@ class Worker:
                         self.module.version
                     ):
                         filtered.append(entry)
-                except Exception:
+                except (InvalidVersion, TypeError, KeyError):
                     filtered.append(entry)
             suitable_entries = filtered
 

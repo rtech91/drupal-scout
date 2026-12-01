@@ -180,6 +180,16 @@ class TestWorker(TestCase):
         self.assertEqual(suitable[0]["version"], "2.0.0")
         self.assertEqual(suitable[1]["version"], "3.0.0")
 
+    def test_find_suitable_entries_retains_unparseable_versions(self):
+        module = Module(name="drupal/test_module")
+        module.version = "2.0.0"
+        worker = Worker(module=module, use_lock_version=True, current_core="10.0.0")
+        entries = [
+            {"version": "dev-main", "requirement_parts": ["10"]},
+            {"requirement_parts": ["10"]},
+        ]
+        self.assertEqual(worker.find_suitable_entries(entries), entries)
+
     def test_find_suitable_entries_no_match(self):
         """
         Test finding suitable entries when no entries match.

@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import json
 import subprocess
 import tempfile
@@ -201,8 +202,9 @@ async def test_run_success_flow():
     composer_data = {
         "require": {"drupal/core-recommended": "9.5.0", "drupal/test": "1.0"}
     }
-    with open(temp_dir.name + "/composer.json", "w") as f:
-        json.dump(composer_data, f)
+    await asyncio.to_thread(
+        Path(temp_dir.name + "/composer.json").write_text, json.dumps(composer_data)
+    )
 
     with (
         patch("drupal_scout.application.FormatterFactory") as MockFormatterFactory,
@@ -265,11 +267,13 @@ async def test_run_calls_handle_info():
     Test that app.run() correctly routes to handle_info when the 'info' command is passed.
     """
     app = Application()
-    with tempfile.TemporaryDirectory() as temp_dir:
-        with patch.object(app, "handle_info") as mock_handle_info:
-            with patch("sys.argv", ["drupal-scout", "-d", temp_dir, "info"]):
-                await app.run()
-                mock_handle_info.assert_called_once()
+    with (
+        tempfile.TemporaryDirectory() as temp_dir,
+        patch.object(app, "handle_info") as mock_handle_info,
+        patch("sys.argv", ["drupal-scout", "-d", temp_dir, "info"]),
+    ):
+        await app.run()
+        mock_handle_info.assert_called_once()
 
 
 def test_handle_info_fallback_version():
@@ -322,13 +326,15 @@ async def test_run_directory_not_found():
     Test app.run() raises DirectoryNotFoundException and exits for non-existent directory.
     """
     app = Application()
-    with patch("sys.argv", ["drupal-scout", "-d", "/non/existent/path/for/test"]):
-        with patch("sys.stderr", new_callable=StringIO) as mock_stderr:
-            with pytest.raises(SystemExit) as exc_info:
-                await app.run()
-            assert exc_info.value.code == 1
-            output = mock_stderr.getvalue()
-            assert "does not exist" in output
+    with (
+        patch("sys.argv", ["drupal-scout", "-d", "/non/existent/path/for/test"]),
+        patch("sys.stderr", new_callable=StringIO) as mock_stderr,
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            await app.run()
+        assert exc_info.value.code == 1
+        output = mock_stderr.getvalue()
+        assert "does not exist" in output
 
 
 @pytest.mark.asyncio
@@ -337,14 +343,16 @@ async def test_run_no_composer_json():
     Test app.run() raises NoComposerJSONFileException and exits when composer.json is missing.
     """
     app = Application()
-    with tempfile.TemporaryDirectory() as temp_dir:
-        with patch("sys.argv", ["drupal-scout", "-d", temp_dir]):
-            with patch("sys.stderr", new_callable=StringIO) as mock_stderr:
-                with pytest.raises(SystemExit) as exc_info:
-                    await app.run()
-                assert exc_info.value.code == 1
-                output = mock_stderr.getvalue()
-                assert "does not contain the composer.json file" in output
+    with (
+        tempfile.TemporaryDirectory() as temp_dir,
+        patch("sys.argv", ["drupal-scout", "-d", temp_dir]),
+        patch("sys.stderr", new_callable=StringIO) as mock_stderr,
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            await app.run()
+        assert exc_info.value.code == 1
+        output = mock_stderr.getvalue()
+        assert "does not contain the composer.json file" in output
 
 
 @pytest.mark.asyncio
@@ -354,17 +362,17 @@ async def test_run_version():
     """
     app = Application()
     # Mocking get_version to return a predictable string
-    with patch(
-        "drupal_scout.application.Application.get_version", return_value="1.1.0"
+    with (
+        patch("drupal_scout.application.Application.get_version", return_value="1.1.0"),
+        patch("sys.argv", ["drupal-scout", "--version"]),
+        patch("sys.stdout", new_callable=StringIO) as mock_stdout,
     ):
-        with patch("sys.argv", ["drupal-scout", "--version"]):
-            with patch("sys.stdout", new_callable=StringIO) as mock_stdout:
-                # argparse version action usually prints to stdout and exits with 0
-                with pytest.raises(SystemExit) as exc_info:
-                    await app.run()
-                assert exc_info.value.code == 0
-                output = mock_stdout.getvalue()
-                assert "drupal-scout 1.1.0" in output
+        # argparse version action usually prints to stdout and exits with 0
+        with pytest.raises(SystemExit) as exc_info:
+            await app.run()
+        assert exc_info.value.code == 0
+        output = mock_stdout.getvalue()
+        assert "drupal-scout 1.1.0" in output
 
 
 @pytest.mark.asyncio
@@ -376,16 +384,20 @@ async def test_run_composer_v1_exits():
     app = Application()
     with tempfile.TemporaryDirectory() as temp_dir:
         # Create composer.json but NO vendor/composer/platform_check.php (Composer v1)
-        with open(join(temp_dir, "composer.json"), "w") as f:
-            json.dump({"require": {"drupal/core": "^9"}}, f)
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.json")).write_text,
+            json.dumps({"require": {"drupal/core": "^9"}}),
+        )
 
-        with patch("sys.argv", ["drupal-scout", "-d", temp_dir]):
-            with patch("sys.stderr", new_callable=StringIO) as mock_stderr:
-                with pytest.raises(SystemExit) as exc_info:
-                    await app.run()
-                assert exc_info.value.code == 1
-                output = mock_stderr.getvalue()
-                assert "Composer v1" in output
+        with (
+            patch("sys.argv", ["drupal-scout", "-d", temp_dir]),
+            patch("sys.stderr", new_callable=StringIO) as mock_stderr,
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                await app.run()
+            assert exc_info.value.code == 1
+            output = mock_stderr.getvalue()
+            assert "Composer v1" in output
 
 
 @pytest.mark.asyncio
@@ -404,8 +416,9 @@ async def test_run_with_lock_file():
         composer_data = {
             "require": {"drupal/core-recommended": "^10.0", "drupal/token": "^1.0"}
         }
-        with open(join(temp_dir, "composer.json"), "w") as f:
-            json.dump(composer_data, f)
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.json")).write_text, json.dumps(composer_data)
+        )
 
         lock_data = {
             "packages": [
@@ -413,8 +426,9 @@ async def test_run_with_lock_file():
                 {"name": "drupal/token", "version": "1.5.0"},
             ]
         }
-        with open(join(temp_dir, "composer.lock"), "w") as f:
-            json.dump(lock_data, f)
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.lock")).write_text, json.dumps(lock_data)
+        )
 
         with (
             patch("drupal_scout.application.FormatterFactory"),
@@ -445,18 +459,22 @@ async def test_run_no_modules_found():
 
         # composer.json with only core — no drupal/* modules
         composer_data = {"require": {"drupal/core": "^10.0"}}
-        with open(join(temp_dir, "composer.json"), "w") as f:
-            json.dump(composer_data, f)
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.json")).write_text, json.dumps(composer_data)
+        )
 
         lock_data = {"packages": [{"name": "drupal/core", "version": "10.2.0"}]}
-        with open(join(temp_dir, "composer.lock"), "w") as f:
-            json.dump(lock_data, f)
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.lock")).write_text, json.dumps(lock_data)
+        )
 
-        with patch("sys.argv", ["drupal-scout", "-d", temp_dir]):
-            with patch("sys.stderr", new_callable=StringIO) as mock_stderr:
-                await app.run()
-                output = mock_stderr.getvalue()
-                assert "No modules were found" in output
+        with (
+            patch("sys.argv", ["drupal-scout", "-d", temp_dir]),
+            patch("sys.stderr", new_callable=StringIO) as mock_stderr,
+        ):
+            await app.run()
+            output = mock_stderr.getvalue()
+            assert "No modules were found" in output
 
 
 def test_get_version_returns_unknown_on_all_failures():
@@ -646,16 +664,17 @@ async def test_run_targeted_scan_requires_core_version():
     """Targeted scan can auto-detect core from local environment when --core is omitted."""
     app = Application()
     with tempfile.TemporaryDirectory() as temp_dir:
-        with open(join(temp_dir, "composer.lock"), "w") as f:
-            json.dump(
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.lock")).write_text,
+            json.dumps(
                 {
                     "packages": [
                         {"name": "drupal/core", "version": "10.1.0"},
                         {"name": "drupal/webform", "version": "6.2.0"},
                     ]
-                },
-                f,
-            )
+                }
+            ),
+        )
 
         with (
             patch("drupal_scout.application.FormatterFactory") as MockFormatterFactory,
@@ -687,21 +706,19 @@ async def test_run_targeted_scan_skips_composer_parsing():
         patch("drupal_scout.application.WorkersManager") as MockWorkersManager,
     ):
         MockWorkersManager.return_value.run = AsyncMock()
-        with patch(
-            "sys.argv",
-            ["drupal-scout", "--core", "10.0.0", "--modules", "drupal/webform"],
+        with (
+            patch(
+                "sys.argv",
+                ["drupal-scout", "--core", "10.0.0", "--modules", "drupal/webform"],
+            ),
+            patch.object(app, "get_required_modules") as mock_get_modules,
+            patch.object(app, "determine_module_versions") as mock_determine_versions,
+            patch.object(app, "is_composer2") as mock_is_composer2,
         ):
-            with (
-                patch.object(app, "get_required_modules") as mock_get_modules,
-                patch.object(
-                    app, "determine_module_versions"
-                ) as mock_determine_versions,
-                patch.object(app, "is_composer2") as mock_is_composer2,
-            ):
-                await app.run()
-                mock_get_modules.assert_not_called()
-                mock_is_composer2.assert_not_called()
-                mock_determine_versions.assert_not_called()
+            await app.run()
+            mock_get_modules.assert_not_called()
+            mock_is_composer2.assert_not_called()
+            mock_determine_versions.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -735,16 +752,17 @@ async def test_run_targeted_scan_core_override_wins_over_auto_detection():
     """When both local metadata and --core are available, --core must win."""
     app = Application()
     with tempfile.TemporaryDirectory() as temp_dir:
-        with open(join(temp_dir, "composer.lock"), "w") as f:
-            json.dump(
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.lock")).write_text,
+            json.dumps(
                 {
                     "packages": [
                         {"name": "drupal/core", "version": "9.5.0"},
                         {"name": "drupal/webform", "version": "6.2.0"},
                     ]
-                },
-                f,
-            )
+                }
+            ),
+        )
 
         with (
             patch("drupal_scout.application.FormatterFactory") as MockFormatterFactory,
@@ -776,16 +794,17 @@ async def test_run_targeted_scan_without_local_module_version_keeps_upstream_onl
     """If a targeted module is not installed locally, scan still proceeds with upstream data only."""
     app = Application()
     with tempfile.TemporaryDirectory() as temp_dir:
-        with open(join(temp_dir, "composer.lock"), "w") as f:
-            json.dump(
+        await asyncio.to_thread(
+            Path(join(temp_dir, "composer.lock")).write_text,
+            json.dumps(
                 {
                     "packages": [
                         {"name": "drupal/core", "version": "10.1.0"},
                         {"name": "drupal/token", "version": "1.5.0"},
                     ]
-                },
-                f,
-            )
+                }
+            ),
+        )
 
         with (
             patch("drupal_scout.application.FormatterFactory") as MockFormatterFactory,
@@ -812,16 +831,18 @@ async def test_run_targeted_scan_without_local_module_version_keeps_upstream_onl
 async def test_run_targeted_scan_exits_when_core_cannot_be_detected():
     """When --core is missing and no local composer metadata exists, targeted scan must fail."""
     app = Application()
-    with tempfile.TemporaryDirectory() as temp_dir:
-        with patch(
+    with (
+        tempfile.TemporaryDirectory() as temp_dir,
+        patch(
             "sys.argv", ["drupal-scout", "-d", temp_dir, "--modules", "drupal/webform"]
-        ):
-            with patch("sys.stderr", new_callable=StringIO) as mock_stderr:
-                with pytest.raises(SystemExit) as exc_info:
-                    await app.run()
-                assert exc_info.value.code == 1
-                output = mock_stderr.getvalue()
-                assert "Unable to determine Drupal core version" in output
+        ),
+        patch("sys.stderr", new_callable=StringIO) as mock_stderr,
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            await app.run()
+        assert exc_info.value.code == 1
+        output = mock_stderr.getvalue()
+        assert "Unable to determine Drupal core version" in output
 
 
 @pytest.mark.asyncio
@@ -849,9 +870,14 @@ async def test_deep_scan_orchestration(make_composer_project, make_git_repo):
     mod2.mkdir(parents=True, exist_ok=True)
     (mod2 / "token.module").write_text("<?php\n")
 
-    subprocess.run(["git", "add", "."], cwd=project_dir, check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "Initial commit"], cwd=project_dir, check=True
+    await asyncio.to_thread(
+        subprocess.run, ["git", "add", "."], cwd=project_dir, check=True
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "commit", "-m", "Initial commit"],
+        cwd=project_dir,
+        check=True,
     )
 
     app = Application()
@@ -915,8 +941,15 @@ async def test_global_deep_scan_orchestration(make_composer_project, make_git_re
     mod1 = project_dir / "web" / "modules" / "contrib" / "webform"
     mod1.mkdir(parents=True, exist_ok=True)
     (mod1 / "webform.module").write_text("<?php\n")
-    subprocess.run(["git", "add", "."], cwd=project_dir, check=True)
-    subprocess.run(["git", "commit", "-m", "Add webform"], cwd=project_dir, check=True)
+    await asyncio.to_thread(
+        subprocess.run, ["git", "add", "."], cwd=project_dir, check=True
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "commit", "-m", "Add webform"],
+        cwd=project_dir,
+        check=True,
+    )
 
     app = Application()
     with patch("drupal_scout.application.WorkersManager") as MockWorkersManager:
@@ -955,8 +988,15 @@ async def test_deep_scan_continuation_on_partial_failure(
     mod1 = project_dir / "web" / "modules" / "contrib" / "webform"
     mod1.mkdir(parents=True, exist_ok=True)
     (mod1 / "webform.module").write_text("<?php\n")
-    subprocess.run(["git", "add", "."], cwd=project_dir, check=True)
-    subprocess.run(["git", "commit", "-m", "Add webform"], cwd=project_dir, check=True)
+    await asyncio.to_thread(
+        subprocess.run, ["git", "add", "."], cwd=project_dir, check=True
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "commit", "-m", "Add webform"],
+        cwd=project_dir,
+        check=True,
+    )
 
     app = Application()
     with patch("drupal_scout.application.WorkersManager") as MockWorkersManager:
@@ -1059,8 +1099,15 @@ async def test_deep_scan_mode_git_orchestration(make_composer_project, make_git_
     mod1 = project_dir / "web" / "modules" / "contrib" / "webform"
     mod1.mkdir(parents=True, exist_ok=True)
     (mod1 / "webform.module").write_text("<?php\n")
-    subprocess.run(["git", "add", "."], cwd=project_dir, check=True)
-    subprocess.run(["git", "commit", "-m", "Add webform"], cwd=project_dir, check=True)
+    await asyncio.to_thread(
+        subprocess.run, ["git", "add", "."], cwd=project_dir, check=True
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "commit", "-m", "Add webform"],
+        cwd=project_dir,
+        check=True,
+    )
 
     app = Application()
     with patch("drupal_scout.application.WorkersManager") as MockWorkersManager:

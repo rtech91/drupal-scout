@@ -1,7 +1,8 @@
 import json
 import os
-from argparse import ArgumentParser
+from argparse import SUPPRESS, ArgumentParser
 from sys import exit
+from typing import TYPE_CHECKING
 
 import jq
 
@@ -11,6 +12,9 @@ from .formatters.formatterfactory import FormatterFactory
 from .module import Module
 from .output import ConsoleOutputHandler, logger
 from .workers_manager import WorkersManager
+
+if TYPE_CHECKING:
+    from .updates import UpdateReport
 
 
 class Application:
@@ -57,6 +61,16 @@ class Application:
                 self.handle_info(args)
                 return
 
+            if args.command in ("updates", "module-status"):
+                if args.composer_runner == "ddev" and args.composer_path:
+                    parser.error(
+                        "--composer-path cannot be combined with --composer-runner ddev"
+                    )
+                if args.format not in ("table", "json"):
+                    parser.error("update reports support only table and json formats")
+                await self._run_updates(args)
+                return
+
             # Targeted scan: specific modules provided via CLI
             if args.modules:
                 await self._run_targeted_scan(args)
@@ -72,6 +86,73 @@ class Application:
         ) as e:
             logger.warning(e.message)
             exit(1)
+
+    async def _run_updates(self, args) -> None:
+        from .formatters.updateformatter import format_json, format_table
+
+        details = args.command == "module-status"
+        try:
+            report = await self.get_update_report(
+                args.directory,
+                composer_runner=args.composer_runner,
+                composer_path=args.composer_path,
+                scope=args.update_scope,
+                include_dev=args.include_dev,
+                check_installability=True,
+                check_security=True,
+                package=args.package if details else None,
+                fallback_network=not args.no_fallback_network,
+            )
+        except (ValueError, TypeError) as exc:
+            logger.error("%s", exc)
+            exit(1)
+        if args.format == "json":
+            self.output.write_raw(format_json(report))
+        else:
+            self.output.print(
+                format_table(
+                    report,
+                    check_installability=True,
+                    check_security=True,
+                    compact=not details,
+                    use_symbols=self.output.supports_unicode(),
+                )
+            )
+        if report["status"] != "complete":
+            exit(1)
+
+    async def get_update_report(
+        self,
+        directory: str,
+        *,
+        composer_runner: str = "auto",
+        composer_path: str | None = None,
+        scope: str = "all",
+        include_dev: bool = False,
+        check_installability: bool = False,
+        check_security: bool = False,
+        package: str | None = None,
+        fallback_network: bool = True,
+    ) -> "UpdateReport":
+        from pathlib import Path
+
+        from .composer import ComposerRunner
+        from .updates import build_report
+
+        project = Path(directory).resolve()
+        runner = ComposerRunner(
+            project, runner=composer_runner, composer_path=composer_path
+        )
+        return await build_report(
+            project,
+            runner,
+            scope=scope,
+            include_dev=include_dev,
+            check_installability=check_installability,
+            check_security=check_security,
+            package=package,
+            fallback_network=fallback_network,
+        )
 
     async def _run_targeted_scan(self, args) -> None:
         """Scan one or more specific modules and optionally use local lock metadata."""
@@ -287,6 +368,41 @@ class Application:
         subparsers.add_parser(
             "info", help="Diagnostic information about the tool and environment"
         )
+        updates = subparsers.add_parser("updates", help="Report Drupal package updates")
+        selection = updates.add_mutually_exclusive_group()
+        selection.add_argument(
+            "--core", dest="update_scope", action="store_const", const="core"
+        )
+        selection.add_argument(
+            "--modules", dest="update_scope", action="store_const", const="modules"
+        )
+        selection.add_argument(
+            "--all", dest="update_scope", action="store_const", const="all"
+        )
+        updates.set_defaults(update_scope="all")
+        details = subparsers.add_parser(
+            "module-status", help="Check locked Drupal packages in detail"
+        )
+        details.add_argument(
+            "package",
+            help="Package name or quoted pattern, e.g. paragraphs or 'drupal/para*'",
+        )
+        details.set_defaults(update_scope="all")
+        for update_parser in (updates, details):
+            update_parser.add_argument("-d", "--directory", default=SUPPRESS)
+            update_parser.add_argument(
+                "-f", "--format", choices=["table", "json"], default=SUPPRESS
+            )
+            update_parser.add_argument("--include-dev", action="store_true")
+            update_parser.add_argument(
+                "--composer-runner", choices=["auto", "host", "ddev"], default="auto"
+            )
+            update_parser.add_argument("--composer-path")
+            update_parser.add_argument(
+                "--no-fallback-network",
+                action="store_true",
+                help="Disable independent public release lookups in DDEV fallback",
+            )
 
         return parser
 
@@ -312,8 +428,8 @@ class Application:
                     match = re.search(r'version\s*=\s*"([^"]+)"', content)
                     if match:
                         return match.group(1)
-            except Exception:
-                pass
+            except (OSError, UnicodeError, ValueError) as exc:
+                logger.debug("Unable to read project version: %s", exc)
         return "Unknown"
 
     def handle_info(self, args):
@@ -376,8 +492,15 @@ class Application:
                     self.determine_drupal_core_version(args_mock)
                     # Use public property to avoid __ direct access if possible
                     core_version = self.drupal_core_version
-            except Exception:
-                pass
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                StopIteration,
+                AttributeError,
+            ) as exc:
+                logger.debug("Unable to determine Drupal core version: %s", exc)
 
         status_data = {
             "Version": f"{version} (verified from metadata)",

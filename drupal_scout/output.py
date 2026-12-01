@@ -38,6 +38,14 @@ class OutputHandler(ABC):
     def print(self, message: str, error: bool = False):
         """Emit arbitrary raw text."""
 
+    def write_raw(self, message: str):
+        """Emit machine-readable text without terminal formatting."""
+        self.print(message)
+
+    def supports_unicode(self) -> bool:
+        """Return whether status symbols can be displayed safely."""
+        return False
+
     @abstractmethod
     def render_info_table(self, title: str, status_dict: dict[str, Any]):
         """Render a structural info table."""
@@ -65,6 +73,22 @@ class ConsoleOutputHandler(OutputHandler):
     def print(self, message: str, error: bool = False):
         console = self._get_console(error)
         console.print(message)
+
+    def write_raw(self, message: str):
+        self._get_console().file.write(message + "\n")
+
+    def supports_unicode(self) -> bool:
+        console = self._get_console()
+        if not console.is_terminal:
+            return False
+        encoding = getattr(console.file, "encoding", None)
+        if not encoding:
+            return False
+        try:
+            "✓✕".encode(encoding)
+        except (UnicodeEncodeError, LookupError):
+            return False
+        return True
 
     def render_info_table(self, title: str, status_dict: dict[str, Any]):
         console = self._get_console(error=False)

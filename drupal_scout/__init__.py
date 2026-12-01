@@ -1,1 +1,1 @@
-from .application import Application
+from .application import Application as Application

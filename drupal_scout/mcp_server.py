@@ -10,12 +10,15 @@ Each tool maps directly to a CLI command/mode:
   - perform_full_project_scan  → drupal-scout (default run)
   - scan_specific_modules      → drupal-scout --modules ... --core ...
   - generate_composer_upgrade_json → drupal-scout --format suggest
+  - get_update_details          → drupal-scout module-status ...
 """
 
+import asyncio
 import json
 import os
 import subprocess
 from argparse import Namespace
+from typing import Literal
 
 from fastmcp import FastMCP
 
@@ -23,10 +26,39 @@ from .application import Application
 from .formatters.jsonformatter import JSONFormatter
 from .formatters.suggestformatter import SuggestFormatter
 from .module import Module
-from .output import SilentOutputHandler
+from .output import SilentOutputHandler, logger
 from .workers_manager import WorkersManager
 
 mcp = FastMCP("drupal-scout")
+
+
+@mcp.tool()
+async def get_update_details(
+    package: str,
+    directory: str = ".",
+    include_dev: bool = False,
+    composer_runner: Literal["auto", "host", "ddev"] = "auto",
+    fallback_network: bool = True,
+) -> dict:
+    """Check locked Drupal packages' updates, installability, and advisories.
+
+    Uses the selected project's Composer environment and may contact configured
+    repositories and execute Composer plugins. Only use trusted projects.
+    """
+    app = Application(output_handler=SilentOutputHandler())
+    try:
+        report = await app.get_update_report(
+            directory,
+            composer_runner=composer_runner,
+            include_dev=include_dev,
+            check_installability=True,
+            check_security=True,
+            package=package,
+            fallback_network=fallback_network,
+        )
+    except (ValueError, TypeError) as exc:
+        return {"error": str(exc)}
+    return dict(report)
 
 
 # ---------------------------------------------------------------------------
@@ -60,7 +92,8 @@ async def get_diagnostic_info(directory: str = ".") -> dict:
 
     # jq binary check
     try:
-        subprocess.run(
+        await asyncio.to_thread(
+            subprocess.run,
             ["jq", "--version"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -88,8 +121,15 @@ async def get_diagnostic_info(directory: str = ".") -> dict:
                 detect_args = Namespace(directory=directory, no_lock=True)
             app.determine_drupal_core_version(detect_args)
             result["drupal_core_version"] = app.drupal_core_version
-        except Exception:
-            pass
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            StopIteration,
+            AttributeError,
+        ) as exc:
+            logger.debug("Unable to determine Drupal core version: %s", exc)
 
     return result
 
@@ -150,7 +190,14 @@ async def perform_full_project_scan(
     # Determine Drupal core version
     try:
         app.determine_drupal_core_version(args_ns)
-    except Exception as e:
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        StopIteration,
+        AttributeError,
+    ) as e:
         return {"error": f"Failed to determine Drupal core version: {e}"}
 
     core_version = app.drupal_core_version
@@ -367,7 +414,14 @@ async def generate_composer_upgrade_json(
             else:
                 detect_args = Namespace(directory=directory, no_lock=True)
             app.determine_drupal_core_version(detect_args)
-        except Exception as e:
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            StopIteration,
+            AttributeError,
+        ) as e:
             return {"error": f"Failed to determine Drupal core version: {e}"}
 
     core_version = app.drupal_core_version
@@ -435,7 +489,7 @@ def _auto_detect_core(app: Application, directory: str) -> str | None:
             return None
         app.determine_drupal_core_version(detect_args)
         return app.drupal_core_version
-    except Exception:
+    except (OSError, ValueError, TypeError, KeyError, StopIteration, AttributeError):
         return None
 
 

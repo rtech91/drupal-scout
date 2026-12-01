@@ -19,6 +19,7 @@ This guide provides comprehensive instructions for connecting and configuring th
    - [`perform_full_project_scan`](#2-perform_full_project_scan)
    - [`scan_specific_modules`](#3-scan_specific_modules)
    - [`generate_composer_upgrade_json`](#4-generate_composer_upgrade_json)
+   - [`get_update_details`](#5-get_update_details)
 8. [Connection Troubleshooting & Diagnostics](#8-connection-troubleshooting--diagnostics)
 
 ---
@@ -379,6 +380,27 @@ Generates a modified `composer.json` payload with compatible transitive module v
     "drupal_core_version": "10.2.0"
   }
   ```
+
+---
+
+### 5. `get_update_details`
+Checks matching locked Drupal packages for available updates, installability,
+and known security advisories. This is equivalent to
+`drupal-scout module-status PACKAGE --format json`; short names resolve under
+`drupal/`, and `*` matches multiple packages.
+
+- **Arguments**:
+  - `package` (*string*, required): Package name or pattern, for example `paragraphs`, `drupal/core`, or `drupal/para*`.
+  - `directory` (*string*, optional, default: `"."`): Drupal project directory.
+  - `include_dev` (*boolean*, optional, default: `false`): Include development-only packages.
+  - `composer_runner` (*string*, optional, default: `"auto"`): `"auto"`, `"host"`, or `"ddev"`.
+  - `fallback_network` (*boolean*, optional, default: `true`): Allow eligible stopped-DDEV public release estimates; `false` disables those lookups, not Composer networking.
+- **Result**: A structured update report, including status, runner context, blocker
+  explanations, and advisory details; invalid inputs return an `error` field.
+- **Trust**: Checks may contact configured repositories and execute Composer
+  plugins. Public fallback lookups disclose package names and the requesting IP
+  to Drupal.org and do not prove installability or security. Only invoke the tool
+  for trusted project directories.
 
 ---
 
