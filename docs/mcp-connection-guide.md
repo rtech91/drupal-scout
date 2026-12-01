@@ -386,8 +386,9 @@ Generates a modified `composer.json` payload with compatible transitive module v
 ### 5. `get_update_details`
 Checks matching locked Drupal packages for available updates, installability,
 and known security advisories. This is equivalent to
-`drupal-scout module-status PACKAGE --format json`; short names resolve under
-`drupal/`, and `*` matches multiple packages.
+`drupal-scout module-status PACKAGE --include install,security --format json`;
+unlike the CLI quick default, the MCP tool requests both checks when `include`
+is omitted. Short names resolve under `drupal/`, and `*` matches multiple packages.
 
 - **Arguments**:
   - `package` (*string*, required): Package name or pattern, for example `paragraphs`, `drupal/core`, or `drupal/para*`.
@@ -395,6 +396,8 @@ and known security advisories. This is equivalent to
   - `include_dev` (*boolean*, optional, default: `false`): Include development-only packages.
   - `composer_runner` (*string*, optional, default: `"auto"`): `"auto"`, `"host"`, or `"ddev"`.
   - `fallback_network` (*boolean*, optional, default: `true`): Allow eligible stopped-DDEV public release estimates; `false` disables those lookups, not Composer networking.
+  - `include` (*array*, optional, default: both checks): Select `"install"` and/or `"security"`. An empty array runs neither; `null` or omission retains both. `"install"` is a dry-run check and does not install packages.
+- **Example**: `{"package": "paragraphs", "include": []}` checks availability only; `{"package": "paragraphs", "include": ["security"]}` includes the advisory audit.
 - **Result**: A structured update report, including status, runner context, blocker
   explanations, and advisory details; invalid inputs return an `error` field.
 - **Trust**: Checks may contact configured repositories and execute Composer

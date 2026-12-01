@@ -181,11 +181,6 @@ def format_table(
             for row in report["results"]
         ):
             details.append(f"{category}: no updates found")
-    summary = ", ".join(
-        f"{key}: {('? (' + str(value) + ' found)' if value else '?') if key == 'advisories' and not report['summary'].get('advisories_complete', True) else value}"
-        for key, value in report["summary"].items()
-        if key != "advisories_complete"
-    )
     try:
         checked = (
             datetime.fromisoformat(context["checked_at"])
@@ -217,5 +212,4 @@ def format_table(
         if compact:
             details.append("Details: drupal-scout module-status <package>")
     details.extend(report["warnings"])
-    details.append(f"Summary: {summary}")
     return Group(header, table, Text("\n".join(details)))

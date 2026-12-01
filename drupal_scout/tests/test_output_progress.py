@@ -155,3 +155,94 @@ async def test_broken_observer_does_not_break_cli(update_project, monkeypatch):
         await Application(BrokenOutput(out_stream=out)).run()
     assert exc.value.code == 1
     assert "Report: incomplete" in out.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_ddev_interrupt_warning_follows_progress_cleanup(
+    update_project, monkeypatch
+):
+    order = []
+
+    class TrackingOutput(ConsoleOutputHandler):
+        @contextmanager
+        def update_progress(self, enabled):
+            try:
+                yield None
+            finally:
+                order.append("close")
+
+    class InterruptedRunner(FakeRunner):
+        selected = "ddev"
+        ddev_interrupted = False
+
+        async def initialize(self):
+            self.ddev_interrupted = True
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(
+        sys, "argv", ["drupal-scout", "updates", "-d", str(update_project)]
+    )
+    monkeypatch.setattr(
+        "drupal_scout.composer.ComposerRunner", lambda *a, **k: InterruptedRunner()
+    )
+    monkeypatch.setattr(
+        "drupal_scout.application.logger.warning", lambda *a: order.append("warning")
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await Application(TrackingOutput()).run()
+    assert order == ["close", "warning"]
+
+
+@pytest.mark.asyncio
+async def test_interrupt_before_ddev_exec_does_not_warn(update_project, monkeypatch):
+    class InterruptedRunner(FakeRunner):
+        selected = "ddev"
+        ddev_interrupted = False
+
+        async def initialize(self):
+            raise asyncio.CancelledError
+
+    warnings = []
+    monkeypatch.setattr(
+        sys, "argv", ["drupal-scout", "updates", "-d", str(update_project)]
+    )
+    monkeypatch.setattr(
+        "drupal_scout.composer.ComposerRunner", lambda *a, **k: InterruptedRunner()
+    )
+    monkeypatch.setattr(
+        "drupal_scout.application.logger.warning", lambda *a: warnings.append(a)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await Application().run()
+    assert not warnings
+
+
+@pytest.mark.asyncio
+async def test_interrupt_during_fallback_warns_about_previous_ddev_timeout(
+    update_project, monkeypatch
+):
+    started = asyncio.Event()
+    warnings = []
+    runner = FakeRunner(False)
+    runner.selected = "ddev"
+    runner.ddev_stopped = True
+    runner.ddev_cleanup_unconfirmed = True
+
+    async def fallback(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        sys, "argv", ["drupal-scout", "updates", "-d", str(update_project)]
+    )
+    monkeypatch.setattr("drupal_scout.composer.ComposerRunner", lambda *a, **k: runner)
+    monkeypatch.setattr("drupal_scout.public_releases.public_estimates", fallback)
+    monkeypatch.setattr(
+        "drupal_scout.application.logger.warning", lambda *a: warnings.append(a)
+    )
+    task = asyncio.create_task(Application().run())
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(warnings) == 1

@@ -1,9 +1,68 @@
 import asyncio
+from contextlib import asynccontextmanager
 
 import pytest
 from aioresponses import CallbackResult, aioresponses
 
 from drupal_scout.public_releases import public_estimates
+
+
+@pytest.mark.asyncio
+async def test_cancelled_public_lookup_closes_response_and_session(monkeypatch):
+    started, response_closed, session_closed = (
+        asyncio.Event(),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+
+    class Content:
+        async def iter_chunked(self, size):
+            started.set()
+            await asyncio.Event().wait()
+            yield b""
+
+    class Response:
+        status = 200
+        content = Content()
+
+    class Session:
+        @asynccontextmanager
+        async def get(self, *args, **kwargs):
+            try:
+                yield Response()
+            finally:
+                response_closed.set()
+
+    @asynccontextmanager
+    async def session(*args, **kwargs):
+        try:
+            yield Session()
+        finally:
+            session_closed.set()
+
+    monkeypatch.setattr("drupal_scout.public_releases.aiohttp.ClientSession", session)
+    project = {
+        "repositories": [{"type": "composer", "url": "https://packages.drupal.org/8"}]
+    }
+    lock = {
+        "packages": [
+            {
+                "name": "drupal/example",
+                "version": "1.0",
+                "source": {
+                    "type": "git",
+                    "url": "https://git.drupalcode.org/project/example.git",
+                },
+            }
+        ]
+    }
+    task = asyncio.create_task(public_estimates(project, lock, ["drupal/example"]))
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert response_closed.is_set()
+    assert session_closed.is_set()
 
 
 @pytest.mark.asyncio

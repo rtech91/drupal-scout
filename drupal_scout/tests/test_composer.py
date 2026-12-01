@@ -166,6 +166,34 @@ async def test_supported_versions(tmp_path, version):
     assert runner.version == version
 
 
+@pytest.mark.parametrize(
+    ("install", "security", "expected"),
+    [
+        (False, False, {"outdated", "validate"}),
+        (True, False, {"outdated", "validate", "update", "prohibits"}),
+        (False, True, {"outdated", "validate", "audit"}),
+        (True, True, set(HELP)),
+    ],
+)
+async def test_capability_probes_follow_selected_checks(
+    tmp_path, install, security, expected
+):
+    runner = ComposerRunner(
+        tmp_path, check_installability=install, check_security=security
+    )
+    calls = install_responses(runner)
+    assert await runner.initialize()
+    assert {call[-1] for call in calls if "help" in call} == expected
+
+
+async def test_quick_mode_ignores_missing_optional_capabilities(tmp_path):
+    runner = ComposerRunner(tmp_path, check_installability=False, check_security=False)
+    help_text = {**HELP, "audit": "", "update": "", "prohibits": ""}
+    calls = install_responses(runner, help_text=help_text)
+    assert await runner.initialize()
+    assert {call[-1] for call in calls if "help" in call} == {"outdated", "validate"}
+
+
 async def test_successful_retry_restores_selection_reason(tmp_path):
     runner = ComposerRunner(tmp_path)
     install_responses(runner, version="2.3.0")
@@ -497,6 +525,111 @@ async def test_timeout_and_cancellation_kill_subprocess(tmp_path, monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert processes[-1].returncode is not None
+
+
+async def test_cancellation_during_spawn_reaps_created_child(tmp_path, monkeypatch):
+    runner = ComposerRunner(tmp_path)
+    original = asyncio.create_subprocess_exec
+    started, release = asyncio.Event(), asyncio.Event()
+    processes = []
+
+    async def delayed_create(*args, **kwargs):
+        process = await original(*args, **kwargs)
+        processes.append(process)
+        started.set()
+        await release.wait()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_create)
+    task = asyncio.create_task(
+        runner._execute(sys.executable, "-c", "import time; time.sleep(10)")
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert processes[0].returncode is not None
+    finally:
+        if processes and processes[0].returncode is None:
+            processes[0].kill()
+            await processes[0].wait()
+
+
+async def test_cancellation_reaps_all_concurrent_owned_children(tmp_path, monkeypatch):
+    runner = ComposerRunner(tmp_path)
+    original = asyncio.create_subprocess_exec
+    ready = asyncio.Event()
+    processes = []
+
+    async def create(*args, **kwargs):
+        process = await original(*args, **kwargs)
+        processes.append(process)
+        if len(processes) == 3:
+            ready.set()
+        return process
+
+    async def run_all():
+        await asyncio.gather(
+            *[
+                runner._execute(sys.executable, "-c", "import time; time.sleep(10)")
+                for _ in range(3)
+            ]
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create)
+    task = asyncio.create_task(run_all())
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert all(process.returncode is not None for process in processes)
+    finally:
+        for process in processes:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+
+
+async def test_ddev_cancellation_records_unconfirmed_container_cleanup(tmp_path):
+    runner = ComposerRunner(tmp_path, "ddev")
+    calls = install_responses(runner)
+    original = runner._execute.side_effect
+    started = asyncio.Event()
+
+    async def execute(*args):
+        if "composer" in args:
+            started.set()
+            await asyncio.Event().wait()
+        return await original(*args)
+
+    runner._execute.side_effect = execute
+    task = asyncio.create_task(runner.initialize())
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert runner.ddev_interrupted
+    assert runner.selected == "ddev"
+    assert not any("kill" in call or "stop" in call for call in calls)
+
+
+async def test_ddev_timeout_records_unconfirmed_container_cleanup(tmp_path):
+    runner = ComposerRunner(tmp_path, "ddev")
+    install_responses(runner)
+    original = runner._execute.side_effect
+
+    async def execute(*args):
+        if "composer" in args:
+            return ProcessResult(None, "", "", "process timed out")
+        return await original(*args)
+
+    runner._execute.side_effect = execute
+    assert not await runner.initialize()
+    assert runner.ddev_cleanup_unconfirmed
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")

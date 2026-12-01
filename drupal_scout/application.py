@@ -1,6 +1,7 @@
+import asyncio
 import json
 import os
-from argparse import SUPPRESS, ArgumentParser
+from argparse import SUPPRESS, ArgumentParser, ArgumentTypeError
 from sys import exit
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,13 @@ if TYPE_CHECKING:
     from .updates import ProgressCallback, UpdateReport
 
 
+def _parse_include(value: str) -> frozenset[str]:
+    checks = [token.strip() for token in value.split(",")]
+    if any(check not in {"install", "security"} for check in checks):
+        raise ArgumentTypeError("expected install and/or security, separated by commas")
+    return frozenset(checks)
+
+
 class Application:
     """
     The main application class.
@@ -24,6 +32,7 @@ class Application:
 
     def __init__(self, output_handler=None):
         self.output = output_handler or ConsoleOutputHandler()
+        self._ddev_cleanup_unconfirmed = False
         self.__modules = {}
         self.__drupal_core_version = (
             "8.8"  # default and minimal supported Drupal core version for upgrade
@@ -91,6 +100,10 @@ class Application:
         from .formatters.updateformatter import format_json, format_table
 
         details = args.command == "module-status"
+        self._ddev_cleanup_unconfirmed = False
+        checks = set().union(*args.include)
+        check_installability = "install" in checks
+        check_security = "security" in checks
         try:
             with self.output.update_progress(args.format == "table") as progress:
                 report = await self.get_update_report(
@@ -99,8 +112,8 @@ class Application:
                     composer_path=args.composer_path,
                     scope=args.update_scope,
                     include_dev=args.include_dev,
-                    check_installability=True,
-                    check_security=True,
+                    check_installability=check_installability,
+                    check_security=check_security,
                     package=args.package if details else None,
                     fallback_network=not args.no_fallback_network,
                     progress=progress,
@@ -108,14 +121,21 @@ class Application:
         except (ValueError, TypeError) as exc:
             logger.error("%s", exc)
             exit(1)
+        except asyncio.CancelledError:
+            if self._ddev_cleanup_unconfirmed:
+                logger.warning(
+                    "DDEV Composer may continue until its container-side timeout; "
+                    "termination is unconfirmed."
+                )
+            raise
         if args.format == "json":
             self.output.write_raw(format_json(report))
         else:
             self.output.print(
                 format_table(
                     report,
-                    check_installability=True,
-                    check_security=True,
+                    check_installability=check_installability,
+                    check_security=check_security,
                     compact=not details,
                     use_symbols=self.output.supports_unicode(),
                 )
@@ -144,19 +164,31 @@ class Application:
 
         project = Path(directory).resolve()
         runner = ComposerRunner(
-            project, runner=composer_runner, composer_path=composer_path
-        )
-        return await build_report(
             project,
-            runner,
-            scope=scope,
-            include_dev=include_dev,
+            runner=composer_runner,
+            composer_path=composer_path,
             check_installability=check_installability,
             check_security=check_security,
-            package=package,
-            fallback_network=fallback_network,
-            progress=progress,
         )
+        try:
+            return await build_report(
+                project,
+                runner,
+                scope=scope,
+                include_dev=include_dev,
+                check_installability=check_installability,
+                check_security=check_security,
+                package=package,
+                fallback_network=fallback_network,
+                progress=progress,
+            )
+        except asyncio.CancelledError:
+            self._ddev_cleanup_unconfirmed = bool(
+                getattr(runner, "ddev_interrupted", False)
+                or getattr(runner, "ddev_exec_active", 0)
+                or getattr(runner, "ddev_cleanup_unconfirmed", False)
+            )
+            raise
 
     async def _run_targeted_scan(self, args) -> None:
         """Scan one or more specific modules and optionally use local lock metadata."""
@@ -397,7 +429,17 @@ class Application:
             update_parser.add_argument(
                 "-f", "--format", choices=["table", "json"], default=SUPPRESS
             )
-            update_parser.add_argument("--include-dev", action="store_true")
+            update_parser.add_argument(
+                "--with-dev", dest="include_dev", action="store_true"
+            )
+            update_parser.add_argument(
+                "--include",
+                action="append",
+                type=_parse_include,
+                default=[],
+                metavar="CHECKS",
+                help="Include install and/or security checks (comma-separated)",
+            )
             update_parser.add_argument(
                 "--composer-runner", choices=["auto", "host", "ddev"], default="auto"
             )

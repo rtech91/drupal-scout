@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from unittest.mock import AsyncMock
 
 import pytest
@@ -222,3 +223,136 @@ async def test_security_phase_does_not_change_audit_results(update_project, audi
     assert [event.phase for event in events].count("security") == 1
     assert sum(call[0] == "audit" for call in runner.calls) == 1
     assert next(event for event in events if event.phase == "security").total is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("install", "security"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+async def test_progress_and_processes_follow_requested_checks(
+    update_project, install, security
+):
+    events: list[ProgressEvent] = []
+    runner = FakeRunner(
+        responses={
+            "outdated": result(_outdated_payload()),
+            "audit": result('{"advisories": []}'),
+            "update": result(stderr="Your requirements could not be resolved", code=2),
+        }
+    )
+    report = await build_report(
+        update_project,
+        runner,
+        check_installability=install,
+        check_security=security,
+        progress=events.append,
+    )
+    phases = [event.phase for event in events]
+    assert ("installability" in phases) is install
+    assert ("security" in phases) is security
+    assert any(call[0] == "update" for call in runner.calls) is install
+    assert any(call[0] == "audit" for call in runner.calls) is security
+    assert all(
+        row["installability"]["status"] == ("blocked" if install else "not_checked")
+        for row in report["results"]
+    )
+    assert all(
+        row["security"]["status"] == ("none_found" if security else "not_checked")
+        for row in report["results"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stage", ["initialize", "outdated", "retry", "audit", "fallback"]
+)
+async def test_cancellation_propagates_during_report_stages(
+    update_project, monkeypatch, stage
+):
+    started, stopped = asyncio.Event(), asyncio.Event()
+    events: list[ProgressEvent] = []
+
+    async def wait():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    class Runner(FakeRunner):
+        outdated_calls = 0
+
+        async def initialize(self):
+            if stage == "initialize":
+                await wait()
+            return await super().initialize()
+
+        async def run(self, *args):
+            if args[0] == "outdated":
+                self.outdated_calls += 1
+                if stage == "retry":
+                    if self.outdated_calls == 1:
+                        return result("invalid")
+                    await wait()
+            if args[0] == stage:
+                await wait()
+            return await super().run(*args)
+
+    runner = Runner(
+        stage != "fallback",
+        responses={
+            "outdated": result(_outdated_payload()),
+            "audit": result('{"advisories": []}'),
+        },
+    )
+    if stage == "fallback":
+        runner.selected = "ddev"
+        runner.ddev_stopped = True
+
+        async def fallback(*args):
+            await wait()
+
+        monkeypatch.setattr("drupal_scout.public_releases.public_estimates", fallback)
+    task = asyncio.create_task(
+        build_report(
+            update_project, runner, check_security=True, progress=events.append
+        )
+    )
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stopped.is_set()
+    assert all(event.phase != "installability" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_inventory_read_finishes_without_continuing_report(
+    update_project, monkeypatch
+):
+    from drupal_scout import updates
+
+    original = updates.load_inventory
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def read_inventory(*args):
+        started.set()
+        try:
+            release.wait(timeout=2)
+            return original(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(updates, "load_inventory", read_inventory)
+    runner = FakeRunner(False)
+    task = asyncio.create_task(build_report(update_project, runner))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert runner.calls == []
+    finally:
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 2)

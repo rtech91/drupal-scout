@@ -46,6 +46,156 @@ def test_update_parser_new_commands_and_removed_options():
             parser.parse_args(args)
 
 
+@pytest.mark.parametrize("command", ["updates", "module-status"])
+def test_with_dev_replaces_include_dev(command):
+    parser = Application().get_argparser_configuration(ArgumentParser())
+    prefix = [command, *(["custom/dev"] if command == "module-status" else [])]
+    args = parser.parse_args([*prefix, "--with-dev", "--include", "security"])
+    assert args.include_dev
+    assert set().union(*args.include) == {"security"}
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args([*prefix, "--include-dev"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["updates", "module-status"])
+async def test_with_dev_includes_dev_packages(update_project, monkeypatch, command):
+    runner = FakeRunner(False)
+    monkeypatch.setattr("drupal_scout.composer.ComposerRunner", lambda *a, **k: runner)
+    args = ["drupal-scout", command]
+    if command == "module-status":
+        args.append("custom/dev")
+    args.extend(["-d", str(update_project), "--with-dev", "-f", "json"])
+    monkeypatch.setattr(sys, "argv", args)
+    output = StringIO()
+    with pytest.raises(SystemExit) as exc:
+        await Application(
+            ConsoleOutputHandler(out_stream=output, err_stream=StringIO())
+        ).run()
+    assert exc.value.code == 1
+    report = json.loads(output.getvalue())
+    assert report["context"]["include_dev"] is True
+    assert "custom/dev" in [row["name"] for row in report["results"]]
+    assert all(row["security"]["status"] == "not_checked" for row in report["results"])
+
+
+@pytest.mark.parametrize("command", ["updates", "module-status"])
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ([], set()),
+        (["--include", "install"], {"install"}),
+        (["--include", "security"], {"security"}),
+        (["--include", "install, security"], {"install", "security"}),
+        (
+            ["--include", "security", "--include", "install,security"],
+            {"install", "security"},
+        ),
+    ],
+)
+def test_include_parser_accumulates_checks(command, options, expected):
+    parser = Application().get_argparser_configuration(ArgumentParser())
+    args = [command, *(["core"] if command == "module-status" else []), *options]
+    parsed = parser.parse_args(args)
+    assert set().union(*parsed.include) == expected
+
+
+@pytest.mark.parametrize("command", ["updates", "module-status"])
+@pytest.mark.parametrize(
+    "value", ["", "  ", "install,", ",security", "install,,security", "other"]
+)
+def test_include_parser_rejects_invalid_values(command, value):
+    parser = Application().get_argparser_configuration(ArgumentParser())
+    args = [
+        command,
+        *(["core"] if command == "module-status" else []),
+        "--include",
+        value,
+    ]
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(args)
+    assert exc.value.code == 2
+
+
+@pytest.mark.asyncio
+async def test_invalid_include_is_rejected_before_runner_access(monkeypatch):
+    monkeypatch.setattr(
+        "drupal_scout.composer.ComposerRunner",
+        lambda *args, **kwargs: pytest.fail("runner should not be constructed"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["drupal-scout", "updates", "-d", "/nonexistent", "--include", "install,bad"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        await Application().run()
+    assert exc.value.code == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["updates", "module-status"])
+@pytest.mark.parametrize(
+    ("include", "install", "security"),
+    [
+        ([], False, False),
+        (["--include", "install"], True, False),
+        (["--include", "security"], False, True),
+        (["--include", "install,security"], True, True),
+    ],
+)
+async def test_cli_executes_only_included_checks(
+    update_project, monkeypatch, command, include, install, security
+):
+    outdated = {
+        "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "10.3.1"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "10.3.1",
+            },
+            {"name": "drupal/example", "version": "1.0.0", "latest": "1.1.0"},
+            {"name": "custom/theme", "version": "2.0.0", "latest": "2.1.0"},
+        ]
+    }
+    runner = FakeRunner(
+        responses={
+            "outdated": result(json.dumps(outdated)),
+            "audit": result('{"advisories": []}'),
+            "update": result(stderr="Your requirements could not be resolved", code=2),
+        }
+    )
+    monkeypatch.setattr("drupal_scout.composer.ComposerRunner", lambda *a, **k: runner)
+    args = [
+        "drupal-scout",
+        command,
+        *(["core"] if command == "module-status" else []),
+        "-d",
+        str(update_project),
+        "-f",
+        "json",
+        *include,
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    output = StringIO()
+    await Application(
+        ConsoleOutputHandler(out_stream=output, err_stream=StringIO())
+    ).run()
+    report = json.loads(output.getvalue())
+    assert any(call[0] == "update" for call in runner.calls) is install
+    assert any(call[0] == "audit" for call in runner.calls) is security
+    assert all(
+        row["installability"]["status"] == ("blocked" if install else "not_checked")
+        for row in report["results"]
+    )
+    assert all(
+        row["security"]["status"] == ("none_found" if security else "not_checked")
+        for row in report["results"]
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["updates", "module-status"])
 @pytest.mark.parametrize(
@@ -172,11 +322,11 @@ async def test_cli_fallback_json_is_pure(tmp_path, monkeypatch):
     assert exc.value.code == 1
     data = json.loads(out.getvalue())
     assert data["status"] == "incomplete"
-    assert data["results"][0]["security"]["status"] == "unknown"
+    assert data["results"][0]["security"]["status"] == "not_checked"
 
 
 @pytest.mark.asyncio
-async def test_cli_table_includes_automatic_check_columns(update_project, monkeypatch):
+async def test_cli_table_includes_requested_check_columns(update_project, monkeypatch):
     out, err = StringIO(), StringIO()
     app = Application(ConsoleOutputHandler(out_stream=out, err_stream=err))
     monkeypatch.setattr(
@@ -189,6 +339,8 @@ async def test_cli_table_includes_automatic_check_columns(update_project, monkey
             str(update_project),
             "--composer-path",
             "/nonexistent/scout-composer",
+            "--include",
+            "install,security",
         ],
     )
     with pytest.raises(SystemExit) as exc:
@@ -242,6 +394,8 @@ elif args[0] == "update":
             "--modules",
             "--composer-path",
             str(composer),
+            "--include",
+            "install,security",
             "-f",
             "json",
         ],
@@ -259,7 +413,71 @@ elif args[0] == "update":
 
 
 @pytest.mark.asyncio
-async def test_automatic_checks_summary(update_project, monkeypatch):
+@pytest.mark.parametrize(
+    ("include", "expected_help"),
+    [
+        (None, {"outdated", "validate"}),
+        ("install", {"outdated", "validate", "update", "prohibits"}),
+        ("security", {"outdated", "validate", "audit"}),
+        ("install,security", {"outdated", "validate", "update", "prohibits", "audit"}),
+    ],
+)
+async def test_cli_real_runner_only_probes_selected_capabilities(
+    update_project, tmp_path, monkeypatch, include, expected_help
+):
+    log = tmp_path / "calls"
+    composer = tmp_path / "fake-composer"
+    composer.write_text(
+        f"""#!{sys.executable}
+import json, sys
+args = sys.argv[3:]
+with open({str(log)!r}, "a") as stream:
+    stream.write(json.dumps(args) + "\\n")
+if args == ["--version"]:
+    print("Composer version 2.8.0")
+elif args[0] == "help":
+    print("--locked --format --all --no-dev --dry-run --with-all-dependencies")
+elif args[0] == "show":
+    print(json.dumps({{"platform": [{{"name": "php", "version": "8.3"}}]}}))
+elif args[0] == "outdated":
+    print(json.dumps({{"locked": [
+        {{"name": "drupal/example", "version": "1.0.0", "latest": "1.1.0"}},
+        {{"name": "custom/theme", "version": "2.0.0", "latest": "2.0.0"}}
+    ]}}))
+elif args[0] == "audit":
+    print(json.dumps({{"advisories": []}}))
+elif args[0] == "update":
+    print("Upgrading drupal/example (1.0.0 => 1.1.0)", file=sys.stderr)
+"""
+    )
+    composer.chmod(0o755)
+    args = [
+        "drupal-scout",
+        "updates",
+        "-d",
+        str(update_project),
+        "--modules",
+        "--composer-path",
+        str(composer),
+        "-f",
+        "json",
+    ]
+    if include:
+        args.extend(["--include", include])
+    monkeypatch.setattr(sys, "argv", args)
+    output = StringIO()
+    await Application(
+        ConsoleOutputHandler(out_stream=output, err_stream=StringIO())
+    ).run()
+    calls = [json.loads(line) for line in log.read_text().splitlines()]
+    assert {call[1] for call in calls if call[0] == "help"} == expected_help
+    assert any(call[0] == "update" for call in calls) is ("update" in expected_help)
+    assert any(call[0] == "audit" for call in calls) is ("audit" in expected_help)
+    assert json.loads(output.getvalue())["status"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_requested_checks_summary(update_project, monkeypatch):
     outdated = {
         "locked": [
             {"name": "drupal/core", "version": "10.3.0", "latest": "10.3.1"},
@@ -291,6 +509,8 @@ async def test_automatic_checks_summary(update_project, monkeypatch):
             "updates",
             "-d",
             str(update_project),
+            "--include",
+            "install,security",
         ],
     )
     output = StringIO()
@@ -329,7 +549,15 @@ async def test_update_details_checks_only_the_requested_package(
     monkeypatch.setattr(
         sys,
         "argv",
-        ["drupal-scout", "module-status", "example", "-d", str(update_project)],
+        [
+            "drupal-scout",
+            "module-status",
+            "example",
+            "-d",
+            str(update_project),
+            "--include",
+            "install,security",
+        ],
     )
     output = StringIO()
     app = Application(ConsoleOutputHandler(out_stream=output, err_stream=StringIO()))
@@ -370,6 +598,8 @@ async def test_update_details_json_keeps_full_findings(update_project, monkeypat
             str(update_project),
             "-f",
             "json",
+            "--include",
+            "security",
         ],
     )
     output = StringIO()

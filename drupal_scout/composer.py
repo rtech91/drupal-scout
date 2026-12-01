@@ -6,6 +6,7 @@ import math
 import os
 import re
 import signal
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -42,6 +43,9 @@ class ComposerRunner:
         runner: str = "auto",
         composer_path: str | Path | None = None,
         timeout: float = 60,
+        *,
+        check_installability: bool = True,
+        check_security: bool = True,
     ) -> None:
         if runner not in ("auto", "host", "ddev"):
             raise ValueError("runner must be auto, host, or ddev")
@@ -58,8 +62,13 @@ class ComposerRunner:
             os.fspath(composer_path) if composer_path is not None else None
         )
         self.timeout = timeout
+        self.check_installability = check_installability
+        self.check_security = check_security
         self.version: str | None = None
         self.ddev_stopped = False
+        self.ddev_interrupted = False
+        self.ddev_cleanup_unconfirmed = False
+        self.ddev_exec_active = 0
         self._ready = False
         self._semaphore = asyncio.Semaphore(4)
         self._timeout_container: str | None = None
@@ -82,6 +91,8 @@ class ComposerRunner:
         self._ready = False
         self.version = None
         self.ddev_stopped = False
+        self.ddev_interrupted = False
+        self.ddev_cleanup_unconfirmed = False
         self.reason = self._selection_reason
         async with self._semaphore:
             result = await self._composer("--version")
@@ -101,6 +112,10 @@ class ComposerRunner:
                 )
                 return False
             for command, options in _CAPABILITIES.items():
+                if command == "audit" and not self.check_security:
+                    continue
+                if command in ("update", "prohibits") and not self.check_installability:
+                    continue
                 result = await self._composer("help", command)
                 if result.error or result.returncode != 0:
                     self.reason = self._failure(
@@ -284,7 +299,17 @@ class ComposerRunner:
                 *args,
             )
         )
-        return await self._execute(*command)
+        self.ddev_exec_active += 1
+        try:
+            result = await self._execute(*command)
+            if result.error and result.returncode is None:
+                self.ddev_cleanup_unconfirmed = True
+            return result
+        except asyncio.CancelledError:
+            self.ddev_interrupted = True
+            raise
+        finally:
+            self.ddev_exec_active -= 1
 
     @staticmethod
     def _failure(context: str, result: ProcessResult) -> str:
@@ -304,17 +329,20 @@ class ComposerRunner:
 
         async def execute() -> int:
             nonlocal process
-            process = await asyncio.create_subprocess_exec(
-                *command,
-                cwd=self.directory,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env={**os.environ, "COMPOSER_NO_INTERACTION": "1"},
-                start_new_session=os.name == "posix",
+            spawn = asyncio.create_task(
+                asyncio.create_subprocess_exec(
+                    *command,
+                    cwd=self.directory,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env={**os.environ, "COMPOSER_NO_INTERACTION": "1"},
+                    start_new_session=os.name == "posix",
+                )
             )
-            assert process.stdout is not None and process.stderr is not None
             try:
+                process = await asyncio.shield(spawn)
+                assert process.stdout is not None and process.stderr is not None
                 await asyncio.gather(
                     read_stream(process.stdout, stdout),
                     read_stream(process.stderr, stderr),
@@ -323,14 +351,19 @@ class ComposerRunner:
                 assert process.returncode is not None
                 return process.returncode
             except BaseException:
-                try:
-                    if os.name == "posix":
-                        os.killpg(process.pid, signal.SIGKILL)
-                    elif process.returncode is None:
-                        process.kill()
-                except ProcessLookupError:
-                    pass
-                await process.wait()
+                if process is None:
+                    with suppress(Exception):
+                        process = await spawn
+                if process is not None:
+                    try:
+                        if os.name == "posix":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        elif process.returncode is None:
+                            process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await process.wait()
+                    await process.communicate()
                 raise
 
         error = None

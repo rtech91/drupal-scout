@@ -81,15 +81,19 @@ drupal-scout [-h] [-v] [-d DIRECTORY] [-n] [-l LIMIT] [-f {table,json,suggest}] 
 drupal-scout updates
 drupal-scout updates --core
 drupal-scout updates --modules
+drupal-scout updates --include install,security
 drupal-scout updates --composer-runner ddev --format json
 drupal-scout updates --composer-path /path/to/composer
 drupal-scout module-status paragraphs
-drupal-scout module-status 'drupal/para*'
+drupal-scout module-status 'drupal/para*' --include security
 drupal-scout module-status drupal/core --composer-runner ddev
 ```
 
-`updates` automatically checks installability and security. Candidate-specific
-Composer dry runs can take time. `OK`/`✓` means the tested
+Both commands check availability only by default. Use `--include install` for
+installability, `--include security` for advisories, or
+`--include install,security` for both. Repeated `--include` options also work.
+`install` runs a Composer dry run; it does not install packages. Candidate-specific
+checks can take time. `OK`/`✓` means the tested
 candidate resolved; `BLOCKED`/`✕` means a confirmed blocker; `?` means unknown.
 In an interactive terminal, both commands show transient phase progress and a
 completed/total candidate-check count. Completed checks may be blocked or
@@ -99,11 +103,13 @@ proof of safety. Use `module-status <package-or-pattern>` for a fresh, focused
 report with blocker explanations and advisories grouped by package. Short names
 resolve under `drupal/`; quote `*` patterns to prevent shell expansion.
 JSON retains full details.
-MCP clients can use `get_update_details` for the same focused report.
+MCP clients can use `get_update_details`. Its `include` array selects
+`"install"` and/or `"security"`; omit it to retain both checks, or pass `[]`
+for availability only.
 `module-status` replaces `update-details`; `--full`, `--check-installability`,
 and `--check-security` are no longer accepted by `updates`.
 
-By default, the report excludes development-only dependencies. Add `--include-dev`
+By default, the report excludes development-only dependencies. Add `--with-dev`
 to include them. Auto selection uses DDEV for DDEV projects, or host Composer
 otherwise; `--composer-runner host` or `ddev` overrides this. DDEV must already be
 running. DDEV checks require a local Docker bind mount and GNU `timeout` in the
@@ -111,6 +117,12 @@ web container; they bypass DDEV command hooks and sync flushing. Composer 2.4+
 is required for authoritative checks. If the selected runner cannot be used, the
 command shows an incomplete inventory and exits nonzero; it never silently switches
 environments or starts DDEV.
+
+Press Ctrl+C to interrupt an active check. Local subprocesses are stopped and
+the terminal is restored; on POSIX the exit status is 130. If a DDEV Composer
+command was active, its container-side termination is not confirmed and it may
+continue until its timeout. A second Ctrl+C can interrupt cleanup, and a file
+read already running in a worker thread may need to finish before shutdown.
 
 For a verified stopped DDEV project, Scout may query public Drupal.org metadata
 for packages whose official source is unambiguous. These results are labeled

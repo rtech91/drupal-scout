@@ -81,6 +81,44 @@ async def test_optional_columns_follow_requested_checks(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("compact", [True, False])
+@pytest.mark.parametrize(
+    ("installability", "security"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+async def test_table_omits_summary_but_json_retains_it(
+    update_project, installability, security, compact
+):
+    report = await build_report(
+        update_project,
+        FakeRunner(False),
+        check_installability=installability,
+        check_security=security,
+    )
+    output = StringIO()
+    Console(file=output, width=200).print(
+        format_table(
+            report,
+            check_installability=installability,
+            check_security=security,
+            compact=compact,
+        )
+    )
+    assert "Summary:" not in output.getvalue()
+    assert "Report: incomplete" in output.getvalue()
+    parsed = json.loads(format_json(report))
+    assert parsed["summary"]["not_checked"] == sum(
+        not checked for checked in (installability, security)
+    ) * len(report["results"])
+    assert parsed["summary"]["advisories_complete"] is False
+    for row in parsed["results"]:
+        assert row["installability"]["status"] == (
+            "unknown" if installability else "not_checked"
+        )
+        assert row["security"]["status"] == ("unknown" if security else "not_checked")
+
+
+@pytest.mark.asyncio
 async def test_requested_columns_appear_with_no_extension_rows(update_project):
     report = await build_report(update_project, FakeRunner(False))
     report["results"] = []
@@ -361,7 +399,7 @@ async def test_header_omits_routine_prose_and_preserves_errors(update_project):
     ):
         assert sentence not in text
     assert "Composer unavailable" in text
-    assert "advisories: ?" in text
+    assert "Report: incomplete" in text
     assert "advisories: 0" not in text
 
 

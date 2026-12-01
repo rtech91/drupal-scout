@@ -1,7 +1,13 @@
 #!/usr/bin/env python
 
 import asyncio
+
 from drupal_scout import Application
+from drupal_scout.output import logger
 
 app = Application()
-asyncio.run(app.run())
+try:
+    asyncio.run(app.run())
+except KeyboardInterrupt:
+    logger.warning("Interrupted.")
+    raise SystemExit(130) from None

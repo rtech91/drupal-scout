@@ -39,20 +39,29 @@ async def get_update_details(
     include_dev: bool = False,
     composer_runner: Literal["auto", "host", "ddev"] = "auto",
     fallback_network: bool = True,
+    include: list[Literal["install", "security"]] | None = None,
 ) -> dict:
     """Check locked Drupal packages' updates, installability, and advisories.
 
+    Omit include to run both checks, or pass an array selecting either check.
+    An empty array checks availability only; install never installs packages.
     Uses the selected project's Composer environment and may contact configured
     repositories and execute Composer plugins. Only use trusted projects.
     """
+    if include is not None and (
+        not isinstance(include, list)
+        or any(check not in ("install", "security") for check in include)
+    ):
+        return {"error": "include must be an array of install and/or security"}
+    checks = {"install", "security"} if include is None else set(include)
     app = Application(output_handler=SilentOutputHandler())
     try:
         report = await app.get_update_report(
             directory,
             composer_runner=composer_runner,
             include_dev=include_dev,
-            check_installability=True,
-            check_security=True,
+            check_installability="install" in checks,
+            check_security="security" in checks,
             package=package,
             fallback_network=fallback_network,
         )
