@@ -128,7 +128,9 @@ class ConsoleOutputHandler(OutputHandler):
         )
         try:
             progress.start()
-            task = progress.add_task("Preparing project...", total=None, count="")
+            task = progress.add_task(
+                "Loading project inventory...", total=None, count=""
+            )
         except (OSError, ValueError, RuntimeError):
             with suppress(OSError, ValueError, RuntimeError):
                 progress.stop()
@@ -137,9 +139,9 @@ class ConsoleOutputHandler(OutputHandler):
 
         def emit(event: "ProgressEvent") -> None:
             descriptions = {
-                "preparation": "Preparing project...",
-                "availability": "Checking available releases...",
-                "security": "Checking security advisories...",
+                "preparation": "Loading project inventory...",
+                "availability": "Receiving module information...",
+                "security": "Collecting security advisories...",
                 "fallback": "Checking public release estimates...",
                 "installability": "Checking installability:",
             }

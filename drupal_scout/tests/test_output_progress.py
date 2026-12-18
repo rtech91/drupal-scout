@@ -37,7 +37,7 @@ def test_update_progress_respects_streams(stdout_tty, stderr_tty, enabled, activ
         if emit:
             emit(ProgressEvent("availability"))
     assert stdout.getvalue() == ""
-    assert ("Checking available releases" in stderr.getvalue()) is active
+    assert ("Receiving module information" in stderr.getvalue()) is active
 
 
 def test_silent_handler_disables_update_progress():
@@ -67,7 +67,7 @@ def test_update_progress_renders_candidate_counts_and_clears():
         emit(ProgressEvent("installability", 0, 3))
         emit(ProgressEvent("installability", 2, 3))
     text = stderr.getvalue()
-    assert "Checking security advisories" in text
+    assert "Collecting security advisories" in text
     assert "0/3 completed" in text and "2/3 completed" in text
     assert "\x1b[2K" in text
     assert stdout.getvalue() == ""
@@ -246,3 +246,23 @@ async def test_interrupt_during_fallback_warns_about_previous_ddev_timeout(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(warnings) == 1
+
+
+@pytest.mark.parametrize(
+    ("phase", "completed", "total", "expected"),
+    [
+        ("preparation", None, None, "Loading project inventory..."),
+        ("availability", None, None, "Receiving module information..."),
+        ("fallback", None, None, "Checking public release estimates..."),
+        ("security", None, None, "Collecting security advisories..."),
+        ("installability", 1, 2, "Checking installability: 1/2 completed"),
+    ],
+)
+def test_update_progress_renders_all_phase_labels(phase, completed, total, expected):
+    stdout, stderr = Stream(True), Stream(True)
+    output = ConsoleOutputHandler(out_stream=stdout, err_stream=stderr)
+    with output.update_progress(True) as emit:
+        assert emit is not None
+        emit(ProgressEvent(phase, completed, total))
+    assert expected in stderr.getvalue()
+    assert stdout.getvalue() == ""

@@ -221,8 +221,8 @@ async def test_progress_only_on_interactive_table(
     with pytest.raises(SystemExit) as exc:
         await Application(ConsoleOutputHandler(out_stream=out, err_stream=err)).run()
     assert exc.value.code == 1
-    assert ("Preparing project" in err.getvalue()) is visible
-    assert "Preparing project" not in out.getvalue()
+    assert ("Loading project inventory" in err.getvalue()) is visible
+    assert "Loading project inventory" not in out.getvalue()
     if fmt == "json":
         assert json.loads(out.getvalue())["status"] == "incomplete"
         assert err.getvalue() == ""
@@ -268,10 +268,10 @@ def test_real_terminal_displays_and_clears_progress(update_project, command):
             process.wait()
         os.close(master)
     output = b"".join(chunks).decode("utf-8", errors="replace")
-    assert "Preparing project" in output
+    assert "Loading project inventory" in output
     assert "\x1b[2K" in output
     assert "Drupal Scout update report" in output
-    assert output.index("Preparing project") < output.index(
+    assert output.index("Loading project inventory") < output.index(
         "Drupal Scout update report"
     )
 
