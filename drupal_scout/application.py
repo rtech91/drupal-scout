@@ -67,7 +67,7 @@ class Application:
             args = parser.parse_args()
 
             if hasattr(args, "command") and args.command == "info":
-                self.handle_info(args)
+                await self.handle_info(args)
                 return
 
             if args.command in ("updates", "module-status"):
@@ -478,7 +478,7 @@ class Application:
                 logger.debug("Unable to read project version: %s", exc)
         return "Unknown"
 
-    def handle_info(self, args):
+    async def handle_info(self, args):
         """
         Handle the 'info' subcommand to provide diagnostic information about the tool and environment.
         """
@@ -488,7 +488,8 @@ class Application:
 
         jq_status = "NOT FOUND OR NOT FUNCTIONAL"
         try:
-            subprocess.run(
+            await asyncio.to_thread(
+                subprocess.run,
                 ["jq", "--version"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -510,6 +511,38 @@ class Application:
         )
 
         composer2_status_str = "DETECTED" if self.is_composer2(args) else "NOT DETECTED"
+
+        composer_runner_str = "auto (unavailable)"
+        try:
+            from pathlib import Path
+
+            from .composer import ComposerRunner
+
+            runner = ComposerRunner(
+                Path(args.directory),
+                runner="auto",
+                check_installability=False,
+                check_security=False,
+            )
+            try:
+                available = await runner.initialize()
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                logger.debug("Unable to probe Composer runner: %s", exc)
+                composer_runner_str = f"{runner.selected} (unavailable: {exc})"
+            else:
+                if available:
+                    if runner.version:
+                        composer_runner_str = (
+                            f"{runner.selected} (available, Composer {runner.version})"
+                        )
+                    else:
+                        composer_runner_str = f"{runner.selected} (available)"
+                else:
+                    composer_runner_str = (
+                        f"{runner.selected} (unavailable: {runner.reason})"
+                    )
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            logger.debug("Unable to detect Composer runner: %s", exc)
 
         core_version = "[Unknown]"
         if composer_json_str == "DETECTED":
@@ -554,6 +587,7 @@ class Application:
             "composer.json": composer_json_str,
             "composer.lock": composer_lock_str,
             "Composer 2": composer2_status_str,
+            "Composer Runner": composer_runner_str,
             "Drupal Core Version": core_version,
         }
         self.output.render_info_table(f"Drupal Scout v{version} Status", status_data)

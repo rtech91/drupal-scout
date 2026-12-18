@@ -224,7 +224,8 @@ async def test_run_success_flow():
     temp_dir.cleanup()
 
 
-def test_handle_info():
+@pytest.mark.asyncio
+async def test_handle_info():
     """
     Test handle_info method for diagnostic output correctness.
     """
@@ -232,21 +233,27 @@ def test_handle_info():
     temp_dir = tempfile.TemporaryDirectory()
 
     # Create dummy composer.json
-    with open(join(temp_dir.name, "composer.json"), "w") as f:
-        json.dump({"require": {"drupal/core": "9.5.0"}}, f)
+    Path(temp_dir.name, "composer.json").write_text(
+        json.dumps({"require": {"drupal/core": "9.5.0"}})
+    )
 
     args = argparse.Namespace(directory=temp_dir.name, command="info")
+    runner = MagicMock(
+        selected="host", version="2.8.0", reason="no DDEV project detected"
+    )
+    runner.initialize = AsyncMock(return_value=True)
 
     # Mocking system dependencies
     with (
         patch("importlib.metadata.version") as mock_version,
         patch("subprocess.run") as mock_run,
+        patch("drupal_scout.composer.ComposerRunner", return_value=runner),
         patch("sys.stdout", new_callable=StringIO) as mock_stdout,
     ):
         mock_version.return_value = "1.1.0"
         mock_run.return_value = MagicMock()  # success for jq check
 
-        app.handle_info(args)
+        await app.handle_info(args)
 
         output = mock_stdout.getvalue()
         assert "Drupal Scout v1.1.0" in output
@@ -255,6 +262,8 @@ def test_handle_info():
         assert "FOUND and FUNCTIONAL" in output
         assert "composer.json" in output
         assert "DETECTED" in output
+        assert "Composer Runner" in output
+        assert "host (available, Composer 2.8.0)" in output
         assert "Drupal Core Version" in output
         assert "9.5.0" in output
 
@@ -276,17 +285,21 @@ async def test_run_calls_handle_info():
         mock_handle_info.assert_called_once()
 
 
-def test_handle_info_fallback_version():
+@pytest.mark.asyncio
+async def test_handle_info_fallback_version():
     """
     Test handle_info fallback to pyproject.toml when package metadata is missing.
     """
     app = Application()
     with tempfile.TemporaryDirectory() as temp_dir:
         args = argparse.Namespace(directory=temp_dir, command="info")
+        runner = MagicMock(selected="host", version=None, reason="unavailable")
+        runner.initialize = AsyncMock(return_value=False)
 
         with (
             patch("importlib.metadata.version", side_effect=PackageNotFoundError),
             patch("subprocess.run"),
+            patch("drupal_scout.composer.ComposerRunner", return_value=runner),
             patch("sys.stdout", new_callable=StringIO) as mock_stdout,
         ):
             original_open = open
@@ -297,24 +310,28 @@ def test_handle_info_fallback_version():
                 return original_open(path, *args, **kwargs)
 
             with patch("builtins.open", side_effect=side_effect):
-                app.handle_info(args)
+                await app.handle_info(args)
                 output = mock_stdout.getvalue()
                 assert "Drupal Scout v1.2.3-fallback" in output
 
 
-def test_handle_info_jq_missing():
+@pytest.mark.asyncio
+async def test_handle_info_jq_missing():
     """
     Test handle_info when jq is missing.
     """
     app = Application()
     with tempfile.TemporaryDirectory() as temp_dir:
         args = argparse.Namespace(directory=temp_dir, command="info")
+        runner = MagicMock(selected="host", version=None, reason="unavailable")
+        runner.initialize = AsyncMock(return_value=False)
         with (
             patch("importlib.metadata.version", return_value="1.1.0"),
             patch("subprocess.run", side_effect=FileNotFoundError),
+            patch("drupal_scout.composer.ComposerRunner", return_value=runner),
             patch("sys.stdout", new_callable=StringIO) as mock_stdout,
         ):
-            app.handle_info(args)
+            await app.handle_info(args)
             output = mock_stdout.getvalue()
             assert "Dependencies (jq)" in output
             assert "NOT FOUND OR NOT FUNCTIONAL" in output
@@ -491,7 +508,8 @@ def test_get_version_returns_unknown_on_all_failures():
         assert result == "Unknown"
 
 
-def test_handle_info_with_lock_detected():
+@pytest.mark.asyncio
+async def test_handle_info_with_lock_detected():
     """
     Test handle_info when both composer.json and composer.lock are present.
     Covers line 211 (args_mock with no_lock=False).
@@ -499,20 +517,25 @@ def test_handle_info_with_lock_detected():
     app = Application()
     with tempfile.TemporaryDirectory() as temp_dir:
         # Create both files
-        with open(join(temp_dir, "composer.json"), "w") as f:
-            json.dump({"require": {"drupal/core": "^10.0"}}, f)
-        with open(join(temp_dir, "composer.lock"), "w") as f:
-            json.dump({"packages": [{"name": "drupal/core", "version": "10.2.0"}]}, f)
+        Path(temp_dir, "composer.json").write_text(
+            json.dumps({"require": {"drupal/core": "^10.0"}})
+        )
+        Path(temp_dir, "composer.lock").write_text(
+            json.dumps({"packages": [{"name": "drupal/core", "version": "10.2.0"}]})
+        )
 
         args = argparse.Namespace(directory=temp_dir, command="info")
+        runner = MagicMock(selected="host", version="2.8.0", reason="no DDEV project")
+        runner.initialize = AsyncMock(return_value=True)
 
         with (
             patch("importlib.metadata.version", return_value="1.2.0"),
             patch("subprocess.run") as mock_run,
+            patch("drupal_scout.composer.ComposerRunner", return_value=runner),
             patch("sys.stdout", new_callable=StringIO) as mock_stdout,
         ):
             mock_run.return_value = MagicMock()
-            app.handle_info(args)
+            await app.handle_info(args)
             output = mock_stdout.getvalue()
             assert "Drupal Core Version" in output
             assert "10.2.0" in output
@@ -520,7 +543,8 @@ def test_handle_info_with_lock_detected():
             assert "DETECTED" in output
 
 
-def test_handle_info_core_version_detection_failure():
+@pytest.mark.asyncio
+async def test_handle_info_core_version_detection_failure():
     """
     Test handle_info when core version detection raises an exception.
     Covers lines 223-224.
@@ -528,22 +552,110 @@ def test_handle_info_core_version_detection_failure():
     app = Application()
     with tempfile.TemporaryDirectory() as temp_dir:
         # Create composer.json with bad content that will fail parsing (invalid JSON)
-        with open(join(temp_dir, "composer.json"), "w") as f:
-            f.write('{"require": invalid')
+        Path(temp_dir, "composer.json").write_text('{"require": invalid')
 
         args = argparse.Namespace(directory=temp_dir, command="info")
+        runner = MagicMock(selected="host", version=None, reason="unavailable")
+        runner.initialize = AsyncMock(return_value=False)
 
         with (
             patch("importlib.metadata.version", return_value="1.2.0"),
             patch("subprocess.run") as mock_run,
+            patch("drupal_scout.composer.ComposerRunner", return_value=runner),
             patch("sys.stdout", new_callable=StringIO) as mock_stdout,
         ):
             mock_run.return_value = MagicMock()
-            app.handle_info(args)
+            await app.handle_info(args)
             output = mock_stdout.getvalue()
             # Should fall back to [Unknown] when detection fails
             assert "Drupal Core Version" in output
             assert "[Unknown]" in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("selected", "available", "version", "reason", "expected"),
+    [
+        (
+            "ddev",
+            True,
+            "2.8.1",
+            "DDEV project detected",
+            "ddev (available, Composer 2.8.1)",
+        ),
+        ("host", True, None, "no DDEV project detected", "host (available)"),
+        (
+            "ddev",
+            False,
+            None,
+            "project is not running",
+            "ddev (unavailable: project is not running)",
+        ),
+    ],
+)
+async def test_handle_info_composer_runner_states(
+    selected, available, version, reason, expected
+):
+    """Test handle_info formats ComposerRunner availability states."""
+    app = Application()
+    with tempfile.TemporaryDirectory() as temp_dir:
+        args = argparse.Namespace(directory=temp_dir, command="info")
+        runner = MagicMock(selected=selected, version=version, reason=reason)
+        runner.initialize = AsyncMock(return_value=available)
+
+        with (
+            patch("importlib.metadata.version", return_value="1.2.0"),
+            patch("subprocess.run"),
+            patch(
+                "drupal_scout.composer.ComposerRunner", return_value=runner
+            ) as mock_cls,
+            patch("sys.stdout", new_callable=StringIO) as mock_stdout,
+        ):
+            await app.handle_info(args)
+            output = mock_stdout.getvalue()
+            assert "Composer Runner" in output
+            assert expected in output
+            mock_cls.assert_called_once()
+            assert mock_cls.call_args.kwargs == {
+                "runner": "auto",
+                "check_installability": False,
+                "check_security": False,
+            }
+
+
+@pytest.mark.asyncio
+async def test_handle_info_composer_runner_exception_and_missing_directory():
+    """Test handle_info falls back cleanly on missing directory or runner errors."""
+    app = Application()
+    args = argparse.Namespace(
+        directory="/nonexistent/drupal-scout-info-dir", command="info"
+    )
+
+    runner = MagicMock(selected="host", version=None, reason="no DDEV")
+    runner.initialize = AsyncMock(side_effect=OSError("probe failed"))
+    with (
+        patch("importlib.metadata.version", return_value="1.2.0"),
+        patch("subprocess.run"),
+        patch("drupal_scout.composer.ComposerRunner", return_value=runner),
+        patch("sys.stdout", new_callable=StringIO) as mock_stdout,
+    ):
+        await app.handle_info(args)
+        output = mock_stdout.getvalue()
+        assert "Composer Runner" in output
+        assert "host (unavailable: probe failed)" in output
+
+    with (
+        patch("importlib.metadata.version", return_value="1.2.0"),
+        patch("subprocess.run"),
+        patch(
+            "drupal_scout.composer.ComposerRunner", side_effect=ValueError("bad path")
+        ),
+        patch("sys.stdout", new_callable=StringIO) as mock_stdout,
+    ):
+        await app.handle_info(args)
+        output = mock_stdout.getvalue()
+        assert "Composer Runner" in output
+        assert "auto (unavailable)" in output
 
 
 def test_determine_module_versions_with_empty_modules():
