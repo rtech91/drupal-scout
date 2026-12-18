@@ -500,6 +500,7 @@ async def test_requested_checks_summary(update_project, monkeypatch):
             "update": result(stderr="Your requirements could not be resolved", code=2),
         }
     )
+    monkeypatch.setenv("COLUMNS", "200")
     monkeypatch.setattr("drupal_scout.composer.ComposerRunner", lambda *a, **k: runner)
     monkeypatch.setattr(
         sys,
@@ -523,6 +524,9 @@ async def test_requested_checks_summary(update_project, monkeypatch):
     assert "Advisories" in text
     assert "A-1" not in text
     assert "BLOCKED" in text
+    assert "drupal/core" in text
+    assert "drupal/example" in text
+    assert "custom/theme" not in text
 
 
 @pytest.mark.asyncio
@@ -626,3 +630,159 @@ async def test_details_missing_package_is_error(update_project, monkeypatch, cap
     assert exc.value.code == 1
     assert "not found" in capsys.readouterr().err
     assert runner.calls == []
+
+
+@pytest.mark.asyncio
+async def test_cli_updates_filters_clean_up_to_date_and_keeps_json_and_module_status(
+    update_project, monkeypatch
+):
+    outdated = {
+        "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "10.3.0"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "10.3.0",
+            },
+            {"name": "drupal/example", "version": "1.0.0", "latest": "1.1.0"},
+            {"name": "custom/theme", "version": "2.0.0", "latest": "2.0.0"},
+        ]
+    }
+    audit = {
+        "advisories": {
+            "custom/theme": [{"advisoryId": "SA-THEME-1", "title": "Theme issue"}]
+        }
+    }
+    runner = FakeRunner(
+        responses={
+            "outdated": result(json.dumps(outdated)),
+            "audit": result(json.dumps(audit), code=1),
+            "update": result(stderr="Your requirements could not be resolved", code=2),
+        }
+    )
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr("drupal_scout.composer.ComposerRunner", lambda *a, **k: runner)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "drupal-scout",
+            "updates",
+            "-d",
+            str(update_project),
+            "--include",
+            "install,security",
+        ],
+    )
+    table_out = StringIO()
+    await Application(
+        ConsoleOutputHandler(out_stream=table_out, err_stream=StringIO())
+    ).run()
+    table_text = table_out.getvalue()
+    assert "drupal/core" not in table_text
+    assert "drupal/example" in table_text
+    assert "custom/theme" in table_text
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "drupal-scout",
+            "updates",
+            "-d",
+            str(update_project),
+            "--include",
+            "install,security",
+            "-f",
+            "json",
+        ],
+    )
+    json_out = StringIO()
+    await Application(
+        ConsoleOutputHandler(out_stream=json_out, err_stream=StringIO())
+    ).run()
+    parsed = json.loads(json_out.getvalue())
+    assert [row["name"] for row in parsed["results"]] == [
+        "drupal/core",
+        "drupal/example",
+        "custom/theme",
+    ]
+    assert parsed["summary"]["updates"] == 1
+    assert parsed["summary"]["blocked"] == 1
+    assert parsed["summary"]["advisories"] == 1
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "drupal-scout",
+            "module-status",
+            "core",
+            "-d",
+            str(update_project),
+            "--include",
+            "install,security",
+        ],
+    )
+    status_out = StringIO()
+    await Application(
+        ConsoleOutputHandler(out_stream=status_out, err_stream=StringIO())
+    ).run()
+    assert "drupal/core" in status_out.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_cli_updates_omits_table_when_all_packages_clean_up_to_date(
+    update_project, monkeypatch
+):
+    outdated = {
+        "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "10.3.0"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "10.3.0",
+            },
+            {"name": "drupal/example", "version": "1.0.0", "latest": "1.0.0"},
+            {"name": "custom/theme", "version": "2.0.0", "latest": "2.0.0"},
+        ]
+    }
+    runner = FakeRunner(responses={"outdated": result(json.dumps(outdated))})
+    monkeypatch.setattr("drupal_scout.composer.ComposerRunner", lambda *a, **k: runner)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["drupal-scout", "updates", "-d", str(update_project)],
+    )
+    table_out = StringIO()
+    await Application(
+        ConsoleOutputHandler(out_stream=table_out, err_stream=StringIO())
+    ).run()
+    text = table_out.getvalue()
+    assert "Project:" in text
+    assert "core: no updates found" in text
+    assert "modules: no updates found" in text
+    assert "themes: no updates found" in text
+    assert "Drupal Scout update report" not in text
+    assert "drupal/core" not in text
+    assert "drupal/example" not in text
+    assert "custom/theme" not in text
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["drupal-scout", "updates", "-d", str(update_project), "-f", "json"],
+    )
+    json_out = StringIO()
+    await Application(
+        ConsoleOutputHandler(out_stream=json_out, err_stream=StringIO())
+    ).run()
+    parsed = json.loads(json_out.getvalue())
+    assert [row["name"] for row in parsed["results"]] == [
+        "drupal/core",
+        "drupal/example",
+        "custom/theme",
+    ]
+    assert parsed["summary"]["updates"] == 0

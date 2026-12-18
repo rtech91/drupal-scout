@@ -5,7 +5,7 @@ import re
 from datetime import datetime
 
 from rich import box
-from rich.console import Group
+from rich.console import Group, RenderableType
 from rich.table import Table
 from rich.text import Text
 
@@ -75,9 +75,18 @@ def format_table(
         table.add_column("Installability", overflow="fold")
     if check_security:
         table.add_column("Advisories", overflow="fold")
+    visible_rows = [
+        row
+        for row in report["results"]
+        if not (
+            compact
+            and row["availability"]["status"] == "up_to_date"
+            and len(row["security"]["advisories"]) == 0
+        )
+    ]
     details: list[str] = []
     reasons: dict[str, dict[str, list[str]]] = {}
-    for row in report["results"]:
+    for row in visible_rows:
         for key in ("availability", "installability", "security"):
             reason = row[key].get("reason")
             if reason and (
@@ -93,7 +102,7 @@ def format_table(
             for warning in report["warnings"]
         )
     }
-    for row in report["results"]:
+    for row in visible_rows:
         row_details: list[str] = []
         availability = row["availability"]
         installability = row["installability"]
@@ -199,7 +208,7 @@ def format_table(
     )
     if report["status"] != "complete":
         details.append("Report: incomplete")
-    if check_installability or check_security:
+    if (visible_rows or not compact) and (check_installability or check_security):
         if check_installability:
             labels = (
                 "✓ = installable; ✕ = blocked"
@@ -212,4 +221,9 @@ def format_table(
         if compact:
             details.append("Details: drupal-scout module-status <package>")
     details.extend(report["warnings"])
-    return Group(header, table, Text("\n".join(details)))
+    renderables: list[RenderableType] = [header]
+    if visible_rows or not compact:
+        renderables.append(table)
+    if details:
+        renderables.append(Text("\n".join(details)))
+    return Group(*renderables)

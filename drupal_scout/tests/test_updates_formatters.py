@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
+from rich.table import Table
 
 from drupal_scout.formatters.updateformatter import format_json, format_table
 from drupal_scout.output import ConsoleOutputHandler
@@ -466,3 +467,137 @@ def test_unicode_symbols_require_compatible_terminal(
     )
     monkeypatch.setattr(output, "_get_console", lambda: console)
     assert output.supports_unicode() is expected
+
+
+@pytest.mark.asyncio
+async def test_compact_updates_filters_clean_up_to_date_and_keeps_actionable_rows(
+    update_project,
+):
+    outdated = {
+        "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "10.3.0"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "10.3.0",
+            },
+            {"name": "drupal/example", "version": "1.0.0", "latest": "1.1.0"},
+            {"name": "custom/theme", "version": "2.0.0", "latest": "2.0.0"},
+        ]
+    }
+    audit = {
+        "advisories": {"custom/theme": [{"advisoryId": "SA-THEME-1", "title": "Issue"}]}
+    }
+    report = await build_report(
+        update_project,
+        FakeRunner(
+            responses={
+                "outdated": result(json.dumps(outdated)),
+                "audit": result(json.dumps(audit), code=1),
+                "update": result(
+                    stderr="Your requirements could not be resolved", code=2
+                ),
+            }
+        ),
+        check_installability=True,
+        check_security=True,
+    )
+    report["results"].append(
+        {
+            **report["results"][0],
+            "name": "drupal/unknown_pkg",
+            "category": "module",
+            "availability": {
+                "status": "unknown",
+                "available_version": None,
+                "update_kind": "unknown",
+                "reason": "lookup failed",
+            },
+        }
+    )
+
+    compact_output = StringIO()
+    compact_group = format_table(
+        report, check_installability=True, check_security=True, compact=True
+    )
+    Console(file=compact_output, width=200).print(compact_group)
+    compact_text = compact_output.getvalue()
+    assert "Drupal Scout update report" in compact_text
+    assert "drupal/core" not in compact_text
+    assert "drupal/example" in compact_text
+    assert "BLOCKED" in compact_text
+    assert "custom/theme" in compact_text
+    assert "drupal/unknown_pkg" in compact_text
+
+    detail_output = StringIO()
+    Console(file=detail_output, width=200).print(
+        format_table(
+            report, check_installability=True, check_security=True, compact=False
+        )
+    )
+    detail_text = detail_output.getvalue()
+    assert "drupal/core" in detail_text
+    assert "drupal/example" in detail_text
+    assert "custom/theme" in detail_text
+    assert "drupal/unknown_pkg" in detail_text
+
+    parsed = json.loads(format_json(report))
+    assert [row["name"] for row in parsed["results"]] == [
+        "drupal/core",
+        "drupal/example",
+        "custom/theme",
+        "drupal/unknown_pkg",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_compact_updates_omits_table_when_all_rows_clean_up_to_date(
+    update_project,
+):
+    outdated = {
+        "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "10.3.0"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "10.3.0",
+            },
+            {"name": "drupal/example", "version": "1.0.0", "latest": "1.0.0"},
+            {"name": "custom/theme", "version": "2.0.0", "latest": "2.0.0"},
+        ]
+    }
+    report = await build_report(
+        update_project,
+        FakeRunner(
+            responses={
+                "outdated": result(json.dumps(outdated)),
+                "audit": result('{"advisories": []}'),
+            }
+        ),
+        check_installability=True,
+        check_security=True,
+    )
+    report["warnings"].append("Lockfile may be stale.")
+
+    compact_group = format_table(
+        report, check_installability=True, check_security=True, compact=True
+    )
+    assert not any(
+        isinstance(renderable, Table) for renderable in compact_group.renderables
+    )
+    output = StringIO()
+    Console(file=output, width=200).print(compact_group)
+    text = output.getvalue()
+    assert "Project:" in text
+    assert "core: no updates found" in text
+    assert "modules: no updates found" in text
+    assert "themes: no updates found" in text
+    assert "Lockfile may be stale." in text
+    assert "Drupal Scout update report" not in text
+    assert "OK = installable" not in text
+    assert "Advisories: 0 = none known" not in text
+
+    detail_group = format_table(
+        report, check_installability=True, check_security=True, compact=False
+    )
+    assert any(isinstance(renderable, Table) for renderable in detail_group.renderables)
