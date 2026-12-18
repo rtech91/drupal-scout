@@ -658,3 +658,87 @@ async def test_timeout_reaps_children_holding_output_open(tmp_path):
 def test_invalid_configuration(tmp_path, kwargs):
     with pytest.raises(ValueError):
         ComposerRunner(tmp_path, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_run_per_command_timeout_overrides_host_and_ddev(tmp_path):
+    host = ComposerRunner(tmp_path, runner="host", timeout=60)
+    host._ready = True
+    seen: list[tuple[tuple[str, ...], float | None]] = []
+
+    async def fake_execute(*command, timeout=None):
+        seen.append((command, timeout))
+        return ProcessResult(0, "", "", None)
+
+    host._execute = fake_execute
+    await host.run("update", "--dry-run", timeout=30.0)
+    assert seen[-1][1] == 30.0
+
+    with pytest.raises(ValueError, match="timeout"):
+        await host.run("update", timeout=0)
+
+    ddev = ComposerRunner(tmp_path, runner="ddev", timeout=60)
+    ddev._ready = True
+    ddev._timeout_container = "0" * 64
+    seen.clear()
+
+    async def fake_ddev_execute(*command, timeout=None):
+        seen.append((command, timeout))
+        if command[:2] == ("ddev", "describe"):
+            return ProcessResult(
+                0,
+                json.dumps(
+                    {
+                        "raw": {
+                            "name": "site",
+                            "approot": str(tmp_path),
+                            "status": "running",
+                            "services": {
+                                "web": {"full_name": "c1", "status": "running"}
+                            },
+                        }
+                    }
+                ),
+                "",
+                None,
+            )
+        if command[:2] == ("docker", "inspect"):
+            return ProcessResult(
+                0,
+                json.dumps(
+                    [
+                        {
+                            "Id": "0" * 64,
+                            "State": {"Running": True},
+                            "Config": {
+                                "Labels": {
+                                    "com.ddev.site-name": "site",
+                                    "com.docker.compose.service": "web",
+                                    "com.ddev.approot": str(tmp_path),
+                                },
+                                "Env": ["DDEV_APPROOT=/var/www/html"],
+                            },
+                            "Mounts": [
+                                {
+                                    "Type": "bind",
+                                    "Source": str(tmp_path),
+                                    "Destination": "/var/www/html",
+                                }
+                            ],
+                        }
+                    ]
+                ),
+                "",
+                None,
+            )
+        return ProcessResult(0, "", "", None)
+
+    ddev._execute = fake_ddev_execute
+    ddev._execute_endpoint = "unix:///var/run/docker.sock"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("DOCKER_HOST", "unix:///var/run/docker.sock")
+        mp.delenv("DOCKER_CONTEXT", raising=False)
+        await ddev.run("update", "--dry-run", timeout=30.0)
+    exec_call, exec_timeout = seen[-1]
+    assert exec_timeout == 30.0
+    assert "31.0s" in exec_call

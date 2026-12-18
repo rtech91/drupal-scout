@@ -1,8 +1,10 @@
 """Read-only, lockfile-based Drupal package update reporting."""
 
 import asyncio
+import inspect
 import json
 import re
+import shlex
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -22,6 +24,12 @@ class ProgressEvent:
     ]
     completed: int | None = None
     total: int | None = None
+    slow: tuple[tuple[str, int], ...] = ()
+
+
+CANDIDATE_TIMEOUT = 30.0
+SLOW_CHECK_THRESHOLD = 15.0
+SLOW_CHECK_INTERVAL = 1.0
 
 
 ProgressCallback = Callable[[ProgressEvent], None]
@@ -118,7 +126,7 @@ class Runner(Protocol):
 
     async def initialize(self) -> bool: ...
 
-    async def run(self, *args: str) -> ProcessResult: ...
+    async def run(self, *args: str, timeout: float | None = None) -> ProcessResult: ...
 
 
 @dataclass
@@ -307,6 +315,28 @@ def _advisories(payload: dict[str, Any]) -> dict[str, list[Advisory]] | None:
     return found
 
 
+def _manual_check_command(
+    runner: Runner, constraints: list[str], include_dev: bool
+) -> str:
+    if getattr(runner, "selected", "host") == "ddev":
+        prefix = ["ddev", "composer"]
+    else:
+        composer_path = getattr(runner, "composer_path", None)
+        prefix = [composer_path or "composer"]
+    cmd = [*prefix, "update", *constraints, "--with-all-dependencies", "--dry-run"]
+    if not include_dev:
+        cmd.append("--no-dev")
+    return shlex.join(cmd)
+
+
+async def _run_command(
+    runner: Runner, *args: str, timeout: float | None = None
+) -> ProcessResult:
+    if timeout is not None and "timeout" in inspect.signature(runner.run).parameters:
+        return await runner.run(*args, timeout=timeout)
+    return await runner.run(*args)
+
+
 async def _check_candidate(
     runner: Runner, item: LockedPackage, candidate: str, include_dev: bool
 ) -> Installability:
@@ -328,10 +358,11 @@ async def _check_candidate(
     ]
     if not include_dev:
         args.append("--no-dev")
-    process = await runner.run(*args)
+    process = await _run_command(runner, *args, timeout=CANDIDATE_TIMEOUT)
     output = f"{process.stdout}\n{process.stderr}"
     if process.error:
-        result["reason"] = process.error
+        manual = _manual_check_command(runner, constraints, include_dev)
+        result["reason"] = f"{process.error}; run manually: {manual}"
     elif process.returncode == 0:
         # A successful command can choose another version or perform no operation.
         if all(
@@ -369,7 +400,14 @@ async def _check_candidate(
             )
         else:
             result["reason"] = "Composer reported a dependency constraint conflict"
-        diagnostic = await runner.run("prohibits", "--locked", item.name, candidate)
+        diagnostic = await _run_command(
+            runner,
+            "prohibits",
+            "--locked",
+            item.name,
+            candidate,
+            timeout=CANDIDATE_TIMEOUT,
+        )
         if not diagnostic.error:
             match = re.search(
                 r"(?m)^\s*([a-z0-9_.-]+/[a-z0-9_.-]+)\s+\S+\s+(requires|conflicts)\s+([a-z0-9_.-]+/[a-z0-9_.-]+|php|ext-[a-z0-9_.-]+)\s+(\([0-9x.*^~<>=| ,+-]+\))",
@@ -382,7 +420,11 @@ async def _check_candidate(
                     f"{match.group(3)} {match.group(4)}"
                 )
     else:
-        result["reason"] = "Composer could not complete the installability check"
+        manual = _manual_check_command(runner, constraints, include_dev)
+        result["reason"] = (
+            "Composer could not complete the installability check; "
+            f"run manually: {manual}"
+        )
     return result
 
 
@@ -723,8 +765,33 @@ async def build_report(
             for row in rows
         )
         completed_candidates = 0
+        active_candidates: dict[str, float] = {}
+        loop = asyncio.get_running_loop()
+
+        def slow_candidates() -> tuple[tuple[str, int], ...]:
+            now = loop.time()
+            return tuple(
+                (name, int(now - started))
+                for name, started in active_candidates.items()
+                if now - started >= SLOW_CHECK_THRESHOLD
+            )
+
         if total_candidates:
             notify(ProgressEvent("installability", 0, total_candidates))
+
+        async def monitor_slow() -> None:
+            while True:
+                await asyncio.sleep(SLOW_CHECK_INTERVAL)
+                slow = slow_candidates()
+                if slow:
+                    notify(
+                        ProgressEvent(
+                            "installability",
+                            completed_candidates,
+                            total_candidates,
+                            slow=slow,
+                        )
+                    )
 
         async def assess(item: LockedPackage, row: PackageResult) -> None:
             nonlocal completed_candidates
@@ -736,17 +803,37 @@ async def build_report(
                 async with semaphore:
                     candidate = availability["available_version"]
                     if candidate is not None:
-                        row["installability"] = await _check_candidate(
-                            runner, item, candidate, include_dev
-                        )
+                        active_candidates[item.name] = loop.time()
+                        try:
+                            row["installability"] = await _check_candidate(
+                                runner, item, candidate, include_dev
+                            )
+                        finally:
+                            active_candidates.pop(item.name, None)
                         completed_candidates += 1
                         notify(
                             ProgressEvent(
-                                "installability", completed_candidates, total_candidates
+                                "installability",
+                                completed_candidates,
+                                total_candidates,
+                                slow=slow_candidates(),
                             )
                         )
 
-        await asyncio.gather(*(assess(item, row) for item, row in zip(selected, rows)))
+        monitor_task = (
+            asyncio.create_task(monitor_slow())
+            if total_candidates and progress is not None
+            else None
+        )
+        try:
+            await asyncio.gather(
+                *(assess(item, row) for item, row in zip(selected, rows))
+            )
+        finally:
+            if monitor_task is not None:
+                monitor_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await monitor_task
 
     incomplete = not available or (check_security and not security_complete)
     for row in rows:

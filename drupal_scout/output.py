@@ -150,6 +150,13 @@ class ConsoleOutputHandler(OutputHandler):
                 if event.completed is not None and event.total is not None
                 else ""
             )
+            if event.slow:
+                slow_text = ", ".join(
+                    f"{name} {elapsed}s" for name, elapsed in event.slow
+                )
+                count = (
+                    f"{count} (slow: {slow_text})" if count else f"(slow: {slow_text})"
+                )
             progress.update(task, description=descriptions[event.phase], count=count)
             progress.refresh()
 

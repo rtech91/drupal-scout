@@ -266,3 +266,13 @@ def test_update_progress_renders_all_phase_labels(phase, completed, total, expec
         emit(ProgressEvent(phase, completed, total))
     assert expected in stderr.getvalue()
     assert stdout.getvalue() == ""
+
+
+def test_update_progress_renders_slow_candidate_suffix():
+    stdout, stderr = Stream(True), Stream(True)
+    output = ConsoleOutputHandler(out_stream=stdout, err_stream=stderr)
+    with output.update_progress(True) as emit:
+        assert emit is not None
+        emit(ProgressEvent("installability", 2, 5, slow=(("drupal/paragraphs", 18),)))
+    assert "2/5 completed (slow: drupal/paragraphs 18s)" in stderr.getvalue()
+    assert stdout.getvalue() == ""

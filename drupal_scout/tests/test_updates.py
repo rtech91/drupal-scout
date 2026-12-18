@@ -770,3 +770,95 @@ async def test_fallback_requested_installability_is_unknown(update_project):
         assert assessment["status"] == "unknown"
         assert assessment["candidate"] is None
         assert assessment["reason"]
+
+
+@pytest.mark.asyncio
+async def test_candidate_check_uses_30s_timeout(update_project):
+    timeouts: list[tuple[str, float | None]] = []
+
+    class TimeoutRunner(FakeRunner):
+        async def run(self, *args, timeout=None):
+            if args[0] in ("update", "prohibits"):
+                timeouts.append((args[0], timeout))
+            return await super().run(*args)
+
+    payload = {
+        "locked": [{"name": "drupal/example", "version": "1.0.0", "latest": "1.1.0"}]
+    }
+    runner = TimeoutRunner(
+        responses={
+            "outdated": result(json.dumps(payload)),
+            "update": result(stderr="Your requirements could not be resolved", code=2),
+            "prohibits": result("drupal/other 1.0.0 requires drupal/example (^1.0)"),
+        }
+    )
+    await build_report(
+        update_project, runner, scope="modules", check_installability=True
+    )
+    assert timeouts == [("update", 30.0), ("prohibits", 30.0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("selected", "composer_path", "include_dev", "scope", "update_resp", "expected"),
+    [
+        (
+            "host",
+            None,
+            False,
+            "modules",
+            result(error="process timed out after 30.0 seconds"),
+            "composer update drupal/example:1.1.0 --with-all-dependencies --dry-run --no-dev",
+        ),
+        (
+            "host",
+            "/opt/bin/composer",
+            True,
+            "modules",
+            result(error="process timed out after 30.0 seconds"),
+            "/opt/bin/composer update drupal/example:1.1.0 --with-all-dependencies --dry-run",
+        ),
+        (
+            "ddev",
+            None,
+            False,
+            "core",
+            result(stderr="unexpected failure", code=1),
+            "ddev composer update drupal/core:10.3.1 drupal/core-recommended:10.3.1 --with-all-dependencies --dry-run --no-dev",
+        ),
+    ],
+)
+async def test_candidate_unknown_includes_environment_aware_manual_command(
+    update_project, selected, composer_path, include_dev, scope, update_resp, expected
+):
+    payload = {
+        "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "10.3.1"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "10.3.1",
+            },
+            {"name": "drupal/example", "version": "1.0.0", "latest": "1.1.0"},
+        ]
+    }
+    runner = FakeRunner(
+        responses={
+            "outdated": result(json.dumps(payload)),
+            "update": update_resp,
+        }
+    )
+    runner.selected = selected
+    runner.composer_path = composer_path
+    report = await build_report(
+        update_project,
+        runner,
+        scope=scope,
+        include_dev=include_dev,
+        check_installability=True,
+    )
+    assessment = report["results"][0]["installability"]
+    assert assessment["status"] == "unknown"
+    assert expected in (assessment["reason"] or "")
+    if include_dev:
+        assert "--no-dev" not in (assessment["reason"] or "")

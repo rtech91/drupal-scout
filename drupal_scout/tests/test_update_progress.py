@@ -356,3 +356,83 @@ async def test_cancelled_inventory_read_finishes_without_continuing_report(
     finally:
         release.set()
         assert await asyncio.to_thread(finished.wait, 2)
+
+
+@pytest.mark.asyncio
+async def test_slow_candidate_progress_surfaces_and_cancels_cleanly(
+    update_project, monkeypatch
+):
+    from drupal_scout import updates
+
+    monkeypatch.setattr(updates, "SLOW_CHECK_THRESHOLD", 0.01)
+    monkeypatch.setattr(updates, "SLOW_CHECK_INTERVAL", 0.01)
+
+    events = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowRunner(FakeRunner):
+        async def run(self, *args):
+            if args[0] == "update":
+                started.set()
+                await release.wait()
+            return await super().run(*args)
+
+    runner = SlowRunner(
+        responses={
+            "outdated": result(
+                json.dumps(
+                    {
+                        "locked": [
+                            {
+                                "name": "drupal/example",
+                                "version": "1.0.0",
+                                "latest": "1.1.0",
+                            }
+                        ]
+                    }
+                )
+            ),
+            "update": result("Upgrading drupal/example (1.0.0 => 1.1.0)"),
+        }
+    )
+
+    async def driver():
+        await started.wait()
+        await asyncio.sleep(0.05)
+        release.set()
+
+    await asyncio.gather(
+        build_report(
+            update_project,
+            runner,
+            scope="modules",
+            check_installability=True,
+            progress=events.append,
+        ),
+        driver(),
+    )
+    assert any(
+        event.phase == "installability"
+        and any(name == "drupal/example" for name, _ in event.slow)
+        for event in events
+    )
+    assert events[-1].phase == "installability"
+    assert events[-1].slow == ()
+
+    # Also verify monitor task cancels cleanly when build_report is cancelled.
+    started.clear()
+    release.clear()
+    task = asyncio.create_task(
+        build_report(
+            update_project,
+            runner,
+            scope="modules",
+            check_installability=True,
+            progress=events.append,
+        )
+    )
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

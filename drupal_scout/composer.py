@@ -135,23 +135,35 @@ class ComposerRunner:
         self._ready = True
         return True
 
-    async def run(self, *args: str) -> ProcessResult:
+    async def run(self, *args: str, timeout: float | None = None) -> ProcessResult:
         """Run arguments on the initialized runner, retaining nonzero results."""
+        if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be positive and finite")
         if not self._ready:
             return ProcessResult(
                 None, "", "", f"Composer runner is unavailable: {self.reason}"
             )
         async with self._semaphore:
-            return await self._composer(*args)
+            return await self._composer(*args, timeout=timeout)
 
-    async def _composer(self, *args: str) -> ProcessResult:
+    async def _composer(
+        self, *args: str, timeout: float | None = None
+    ) -> ProcessResult:
         if self.selected == "ddev":
-            return await self._ddev_composer(*args)
-        return await self._execute(
-            self.composer_path or "composer", "--no-interaction", "--no-ansi", *args
+            return await self._ddev_composer(*args, timeout=timeout)
+        command = (
+            self.composer_path or "composer",
+            "--no-interaction",
+            "--no-ansi",
+            *args,
         )
+        if timeout is None:
+            return await self._execute(*command)
+        return await self._execute(*command, timeout=timeout)
 
-    async def _ddev_composer(self, *args: str) -> ProcessResult:
+    async def _ddev_composer(
+        self, *args: str, timeout: float | None = None
+    ) -> ProcessResult:
         # Docker exec never starts a stopped container, unlike ddev composer/exec.
         status = await self._execute(
             "ddev", "describe", "--json-output", "--skip-hooks"
@@ -287,12 +299,13 @@ class ComposerRunner:
         for key in ("COMPOSER_NO_BLOCKING", "COMPOSER_NO_SECURITY_BLOCKING"):
             if key in os.environ:
                 command.extend(("--env", f"{key}={os.environ[key]}"))
+        effective_timeout = self.timeout if timeout is None else timeout
         command.extend(
             (
                 container_id,
                 "timeout",
                 "--kill-after=1s",
-                f"{self.timeout + 1}s",
+                f"{effective_timeout + 1}s",
                 "composer",
                 "--no-interaction",
                 "--no-ansi",
@@ -301,7 +314,10 @@ class ComposerRunner:
         )
         self.ddev_exec_active += 1
         try:
-            result = await self._execute(*command)
+            if timeout is None:
+                result = await self._execute(*command)
+            else:
+                result = await self._execute(*command, timeout=timeout)
             if result.error and result.returncode is None:
                 self.ddev_cleanup_unconfirmed = True
             return result
@@ -315,7 +331,10 @@ class ComposerRunner:
     def _failure(context: str, result: ProcessResult) -> str:
         return f"{context} failed: {result.error or f'exit code {result.returncode}'}"
 
-    async def _execute(self, *command: str) -> ProcessResult:
+    async def _execute(
+        self, *command: str, timeout: float | None = None
+    ) -> ProcessResult:
+        effective_timeout = self.timeout if timeout is None else timeout
         stdout, stderr = bytearray(), bytearray()
         overflow = [False]
         process: asyncio.subprocess.Process | None = None
@@ -369,11 +388,11 @@ class ComposerRunner:
         error = None
         returncode = None
         try:
-            returncode = await asyncio.wait_for(execute(), timeout=self.timeout)
+            returncode = await asyncio.wait_for(execute(), timeout=effective_timeout)
             if overflow[0]:
                 error = "process output exceeded the limit"
         except TimeoutError:
-            error = f"process timed out after {self.timeout} seconds"
+            error = f"process timed out after {effective_timeout} seconds"
         except OSError as exc:
             error = f"could not execute process: {exc}"
         return ProcessResult(
