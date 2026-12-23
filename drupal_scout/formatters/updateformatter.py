@@ -180,16 +180,27 @@ def format_table(
             f"{name} ({', '.join(checks)})" for name, checks in scopes.items()
         )
         details.append(f"{affected}: {reason}")
+    active_kinds = context.get("update_kinds")
+    kind_label = (
+        f"{'/'.join(active_kinds)} "
+        if active_kinds and "all" not in active_kinds
+        else ""
+    )
     for category, status in report["categories"].items():
         if status == "complete" and not any(
             row["availability"]["status"] == "update"
+            and (
+                not active_kinds
+                or "all" in active_kinds
+                or row["availability"]["update_kind"] in active_kinds
+            )
             and {"core": "core", "module": "modules", "theme": "themes"}[
                 row["category"]
             ]
             == category
             for row in report["results"]
         ):
-            details.append(f"{category}: no updates found")
+            details.append(f"{category}: no {kind_label}updates found")
     try:
         checked = (
             datetime.fromisoformat(context["checked_at"])

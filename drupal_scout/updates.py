@@ -5,7 +5,7 @@ import inspect
 import json
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -83,6 +83,7 @@ class ProjectContext(TypedDict):
     scope: str
     include_dev: bool
     check_scenario: str | None
+    update_kinds: NotRequired[list[str]]
     target_package: NotRequired[str]
     target_pattern: NotRequired[str]
     target_packages: NotRequired[list[str]]
@@ -435,6 +436,7 @@ async def build_report(
     include_dev: bool = False,
     check_installability: bool = False,
     check_security: bool = False,
+    update_kinds: Sequence[str] | None = None,
     package: str | None = None,
     fallback_network: bool = True,
     progress: ProgressCallback | None = None,
@@ -446,12 +448,19 @@ async def build_report(
 
     notify(ProgressEvent("preparation"))
     inventory = await asyncio.to_thread(load_inventory, directory, include_dev)
+    raw_kinds = {kind.lower() for kind in (update_kinds or ())}
+    active_kinds: list[str] | None = (
+        None
+        if not raw_kinds or "all" in raw_kinds
+        else [kind for kind in ("major", "minor", "patch") if kind in raw_kinds]
+    )
     selected = [
         item
         for item in inventory
         if scope == "all"
         or (scope == "core" and item.category == "core")
-        or (scope == "modules" and item.category in ("module", "theme"))
+        or (scope == "modules" and item.category == "module")
+        or (scope == "themes" and item.category == "theme")
     ]
     if package is not None:
         normalized = package.lower()
@@ -495,6 +504,8 @@ async def build_report(
         "include_dev": include_dev,
         "check_scenario": SCENARIO if check_installability else None,
     }
+    if active_kinds is not None:
+        context["update_kinds"] = active_kinds
     if package is not None:
         if "*" in normalized:
             context["scope"] = "packages"
@@ -506,11 +517,7 @@ async def build_report(
     warnings: list[str] = []
     rows: list[PackageResult] = []
     categories = {
-        category: "complete"
-        if scope == "all"
-        or scope == category
-        or (scope == "modules" and category == "themes")
-        else "not_selected"
+        category: "complete" if scope == "all" or scope == category else "not_selected"
         for category in ("core", "modules", "themes")
     }
     if package is not None:
@@ -757,13 +764,31 @@ async def build_report(
                     "reason": audit_reason if audit_incomplete else None,
                 }
 
+    if active_kinds is not None:
+        filtered = [
+            (item, row)
+            for item, row in zip(selected, rows)
+            if row["availability"]["status"] != "update"
+            or row["availability"]["update_kind"] in active_kinds
+            or len(row["security"]["advisories"]) > 0
+        ]
+        selected = [item for item, _ in filtered]
+        rows = [row for _, row in filtered]
+
     if check_installability:
         semaphore = asyncio.Semaphore(4)
-        total_candidates = sum(
-            row["availability"]["status"] == "update"
-            and row["availability"]["available_version"] is not None
-            for row in rows
-        )
+
+        def needs_installability_check(row: PackageResult) -> bool:
+            availability = row["availability"]
+            return (
+                availability["status"] == "update"
+                and availability["available_version"] is not None
+                and (
+                    active_kinds is None or availability["update_kind"] in active_kinds
+                )
+            )
+
+        total_candidates = sum(needs_installability_check(row) for row in rows)
         completed_candidates = 0
         active_candidates: dict[str, float] = {}
         loop = asyncio.get_running_loop()
@@ -799,7 +824,7 @@ async def build_report(
             if availability["status"] == "unknown":
                 row["installability"] = _assessment("unknown", availability["reason"])
                 row["installability"]["scenario"] = SCENARIO
-            elif availability["status"] == "update":
+            elif needs_installability_check(row):
                 async with semaphore:
                     candidate = availability["available_version"]
                     if candidate is not None:

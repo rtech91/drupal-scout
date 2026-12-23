@@ -27,9 +27,50 @@ def test_update_parser_separates_existing_and_subcommand_options():
 
 def test_update_parser_rejects_conflicting_selectors():
     parser = Application().get_argparser_configuration(ArgumentParser())
+    for conflicting in (
+        ["updates", "--core", "--all"],
+        ["updates", "--modules", "--themes"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(conflicting)
+        assert exc.value.code == 2
+    assert parser.parse_args(["updates", "--themes"]).update_scope == "themes"
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ([], []),
+        (["--kind", "major"], [{"major"}]),
+        (["--kind", "minor, patch"], [{"minor", "patch"}]),
+        (["--kind", "major", "--kind", "all"], [{"major"}, {"all"}]),
+    ],
+)
+def test_kind_parser_accumulates_values(options, expected):
+    parser = Application().get_argparser_configuration(ArgumentParser())
+    parsed = parser.parse_args(["updates", *options])
+    assert parsed.kind == expected
+
+
+@pytest.mark.parametrize(
+    "value", ["", "  ", "major,", ",minor", "major,,patch", "security"]
+)
+def test_kind_parser_rejects_invalid_values(value):
+    parser = Application().get_argparser_configuration(ArgumentParser())
     with pytest.raises(SystemExit) as exc:
-        parser.parse_args(["updates", "--core", "--all"])
+        parser.parse_args(["updates", "--kind", value])
     assert exc.value.code == 2
+
+
+def test_module_status_does_not_accept_kind_or_themes():
+    parser = Application().get_argparser_configuration(ArgumentParser())
+    for args in (
+        ["module-status", "core", "--kind", "minor"],
+        ["module-status", "core", "--themes"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(args)
+        assert exc.value.code == 2
 
 
 def test_update_parser_new_commands_and_removed_options():
@@ -786,3 +827,106 @@ async def test_cli_updates_omits_table_when_all_packages_clean_up_to_date(
         "custom/theme",
     ]
     assert parsed["summary"]["updates"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cli_updates_themes_and_kind_filtering(update_project, monkeypatch):
+    outdated = {
+        "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "11.0.0"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "11.0.0",
+            },
+            {"name": "drupal/example", "version": "1.0.0", "latest": "1.1.0"},
+            {"name": "custom/theme", "version": "2.0.0", "latest": "2.0.1"},
+        ]
+    }
+    runner = FakeRunner(
+        responses={
+            "outdated": result(json.dumps(outdated)),
+            "update": result("Upgrading custom/theme (2.0.0 => 2.0.1)"),
+        }
+    )
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr("drupal_scout.composer.ComposerRunner", lambda *a, **k: runner)
+
+    # --themes selects only theme packages
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "drupal-scout",
+            "updates",
+            "-d",
+            str(update_project),
+            "--themes",
+            "-f",
+            "json",
+        ],
+    )
+    themes_out = StringIO()
+    await Application(
+        ConsoleOutputHandler(out_stream=themes_out, err_stream=StringIO())
+    ).run()
+    themes_report = json.loads(themes_out.getvalue())
+    assert [row["name"] for row in themes_report["results"]] == ["custom/theme"]
+    assert themes_report["categories"] == {
+        "core": "not_selected",
+        "modules": "not_selected",
+        "themes": "complete",
+    }
+
+    # --kind patch filters out major core & minor module, skips their installability checks
+    runner.calls.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "drupal-scout",
+            "updates",
+            "-d",
+            str(update_project),
+            "--kind",
+            "patch",
+            "--include",
+            "install",
+            "-f",
+            "json",
+        ],
+    )
+    patch_out = StringIO()
+    await Application(
+        ConsoleOutputHandler(out_stream=patch_out, err_stream=StringIO())
+    ).run()
+    patch_report = json.loads(patch_out.getvalue())
+    assert patch_report["context"]["update_kinds"] == ["patch"]
+    assert [row["name"] for row in patch_report["results"]] == ["custom/theme"]
+    assert patch_report["summary"]["updates"] == 1
+    assert sum(call[0] == "update" for call in runner.calls) == 1
+
+    # --kind major,all treats `all` as no restriction
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "drupal-scout",
+            "updates",
+            "-d",
+            str(update_project),
+            "--kind",
+            "major",
+            "--kind",
+            "all",
+            "-f",
+            "json",
+        ],
+    )
+    all_out = StringIO()
+    await Application(
+        ConsoleOutputHandler(out_stream=all_out, err_stream=StringIO())
+    ).run()
+    all_report = json.loads(all_out.getvalue())
+    assert "update_kinds" not in all_report["context"]
+    assert len(all_report["results"]) == 3

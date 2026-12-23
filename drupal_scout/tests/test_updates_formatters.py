@@ -47,7 +47,17 @@ async def test_table_identifies_completed_category_without_updates(update_projec
     output = StringIO()
     Console(file=output, width=160).print(format_table(report))
     assert "modules: no updates found" in output.getvalue()
-    assert "themes: no updates found" in output.getvalue()
+    assert "themes: no updates found" not in output.getvalue()
+
+    themes_report = await build_report(
+        update_project,
+        FakeRunner(responses={"outdated": result(json.dumps(payload))}),
+        scope="themes",
+    )
+    themes_output = StringIO()
+    Console(file=themes_output, width=160).print(format_table(themes_report))
+    assert "themes: no updates found" in themes_output.getvalue()
+    assert "modules: no updates found" not in themes_output.getvalue()
 
 
 @pytest.mark.parametrize(
@@ -601,3 +611,33 @@ async def test_compact_updates_omits_table_when_all_rows_clean_up_to_date(
         report, check_installability=True, check_security=True, compact=False
     )
     assert any(isinstance(renderable, Table) for renderable in detail_group.renderables)
+
+
+@pytest.mark.asyncio
+async def test_compact_updates_shows_kind_aware_no_updates_message(update_project):
+    outdated = {
+        "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "11.0.0"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "11.0.0",
+            },
+            {"name": "drupal/example", "version": "1.0.0", "latest": "1.1.0"},
+            {"name": "custom/theme", "version": "2.0.0", "latest": "2.0.0"},
+        ]
+    }
+    report = await build_report(
+        update_project,
+        FakeRunner(responses={"outdated": result(json.dumps(outdated))}),
+        scope="all",
+        update_kinds=["patch"],
+    )
+    output = StringIO()
+    group = format_table(report, compact=True)
+    assert not any(isinstance(renderable, Table) for renderable in group.renderables)
+    Console(file=output, width=200).print(group)
+    text = output.getvalue()
+    assert "core: no patch updates found" in text
+    assert "modules: no patch updates found" in text
+    assert "themes: no patch updates found" in text

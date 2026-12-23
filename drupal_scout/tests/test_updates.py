@@ -276,7 +276,8 @@ async def test_invalid_or_missing_result_is_unknown(update_project):
     report = await build_report(update_project, runner, scope="modules")
     assert report["status"] == "incomplete"
     assert report["categories"]["modules"] == "incomplete"
-    assert len(report["results"]) == 2
+    assert report["categories"]["themes"] == "not_selected"
+    assert len(report["results"]) == 1
 
 
 def test_missing_core_rejected(update_project):
@@ -435,6 +436,12 @@ async def test_unparseable_version_is_unknown(update_project):
 async def test_installability_distinguishes_solve_conflict_and_timeout(update_project):
     outdated = {
         "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "10.3.0"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "10.3.0",
+            },
             {"name": "drupal/example", "version": "1.0.0", "latest": "1.1.0"},
             {"name": "custom/theme", "version": "2.0.0", "latest": "2.1.0"},
         ]
@@ -453,9 +460,10 @@ async def test_installability_distinguishes_solve_conflict_and_timeout(update_pr
 
     runner = Solver()
     report = await build_report(
-        update_project, runner, scope="modules", check_installability=True
+        update_project, runner, scope="all", check_installability=True
     )
     assert [r["installability"]["status"] for r in report["results"]] == [
+        "not_checked",
         "installable",
         "blocked",
     ]
@@ -640,10 +648,11 @@ async def test_partial_lookup_preserves_known_results(update_project):
         "locked": [{"name": "drupal/example", "version": "1.0.0", "latest": "1.2.0"}]
     }
     runner = FakeRunner(responses={"outdated": result(json.dumps(payload))})
-    report = await build_report(update_project, runner, scope="modules")
+    report = await build_report(update_project, runner, scope="all")
     assert report["status"] == "incomplete"
-    assert report["results"][0]["availability"]["status"] == "update"
-    assert report["results"][1]["availability"]["status"] == "unknown"
+    by_name = {row["name"]: row["availability"]["status"] for row in report["results"]}
+    assert by_name["drupal/example"] == "update"
+    assert by_name["custom/theme"] == "unknown"
 
 
 @pytest.mark.asyncio
@@ -654,9 +663,19 @@ async def test_scope_and_dev_in_fallback(update_project):
     assert [r["name"] for r in report["results"]] == [
         "drupal/example",
         "custom/dev",
-        "custom/theme",
     ]
     assert report["categories"]["core"] == "not_selected"
+    assert report["categories"]["themes"] == "not_selected"
+
+    themes_report = await build_report(
+        update_project, FakeRunner(False), scope="themes"
+    )
+    assert [r["name"] for r in themes_report["results"]] == ["custom/theme"]
+    assert themes_report["categories"] == {
+        "core": "not_selected",
+        "modules": "not_selected",
+        "themes": "incomplete",
+    }
 
 
 @pytest.mark.asyncio
@@ -703,9 +722,10 @@ async def test_bulk_failure_recovers_successful_individual_lookup(update_project
                 return result(stderr="repository unavailable", code=1)
             return result("ok")
 
-    report = await build_report(update_project, PartialRunner(), scope="modules")
-    assert report["results"][0]["availability"]["status"] == "update"
-    assert report["results"][1]["availability"]["status"] == "unknown"
+    report = await build_report(update_project, PartialRunner(), scope="all")
+    by_name = {row["name"]: row["availability"]["status"] for row in report["results"]}
+    assert by_name["drupal/example"] == "update"
+    assert by_name["custom/theme"] == "unknown"
     assert report["status"] == "incomplete"
 
 
@@ -862,3 +882,107 @@ async def test_candidate_unknown_includes_environment_aware_manual_command(
     assert expected in (assessment["reason"] or "")
     if include_dev:
         assert "--no-dev" not in (assessment["reason"] or "")
+
+
+@pytest.mark.asyncio
+async def test_update_kinds_filters_before_installability_and_preserves_unknown_and_advisories(
+    update_project,
+):
+    outdated = {
+        "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "11.0.0"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "11.0.0",
+            },
+            {"name": "drupal/example", "version": "1.0.0", "latest": "1.1.0"},
+            {"name": "custom/theme", "version": "2.0.0", "latest": "2.0.0"},
+        ]
+    }
+    audit = {
+        "advisories": {
+            "custom/theme": [{"advisoryId": "SA-THEME-1", "title": "Theme issue"}]
+        }
+    }
+    runner = FakeRunner(
+        responses={
+            "outdated": result(json.dumps(outdated)),
+            "audit": result(json.dumps(audit), code=1),
+            "update": result(stderr="Upgrading drupal/example (1.0.0 => 1.1.0)"),
+        }
+    )
+    report = await build_report(
+        update_project,
+        runner,
+        scope="all",
+        check_installability=True,
+        check_security=True,
+        update_kinds=["minor"],
+    )
+    assert report["context"]["update_kinds"] == ["minor"]
+    assert [row["name"] for row in report["results"]] == [
+        "drupal/example",
+        "custom/theme",
+    ]
+    assert report["summary"]["updates"] == 1
+    assert report["summary"]["advisories"] == 1
+    # Major core update was filtered out BEFORE check_installability ran.
+    update_calls = [call for call in runner.calls if call[0] == "update"]
+    assert len(update_calls) == 1
+    assert "drupal/example:1.1.0" in update_calls[0]
+
+    # Unknown availability rows stay visible even when update_kinds is active.
+    report_unknown = await build_report(
+        update_project, FakeRunner(False), scope="all", update_kinds=["patch"]
+    )
+    assert len(report_unknown["results"]) == 3
+    assert all(
+        row["availability"]["status"] == "unknown" for row in report_unknown["results"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_kinds_keeps_non_matching_update_with_advisories_without_dry_run(
+    update_project,
+):
+    outdated = {
+        "locked": [
+            {"name": "drupal/core", "version": "10.3.0", "latest": "10.3.0"},
+            {
+                "name": "drupal/core-recommended",
+                "version": "10.3.0",
+                "latest": "10.3.0",
+            },
+            {"name": "drupal/example", "version": "1.0.0", "latest": "2.0.0"},
+            {"name": "custom/theme", "version": "2.0.0", "latest": "2.0.0"},
+        ]
+    }
+    audit = {
+        "advisories": {
+            "drupal/example": [{"advisoryId": "SA-MOD-1", "title": "Major-only fix"}]
+        }
+    }
+    runner = FakeRunner(
+        responses={
+            "outdated": result(json.dumps(outdated)),
+            "audit": result(json.dumps(audit), code=1),
+        }
+    )
+    report = await build_report(
+        update_project,
+        runner,
+        scope="all",
+        check_installability=True,
+        check_security=True,
+        update_kinds=["patch"],
+    )
+    example = next(row for row in report["results"] if row["name"] == "drupal/example")
+    assert example["availability"]["update_kind"] == "major"
+    assert example["security"]["advisories"][0]["id"] == "SA-MOD-1"
+    assert example["installability"]["status"] == "not_checked"
+    assert report["summary"]["advisories"] == 1
+    assert report["summary"]["updates"] == 1
+    assert not any(call[0] == "update" for call in runner.calls)
+
+

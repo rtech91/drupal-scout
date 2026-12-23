@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 from argparse import SUPPRESS, ArgumentParser, ArgumentTypeError
+from collections.abc import Sequence
 from sys import exit
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,15 @@ def _parse_include(value: str) -> frozenset[str]:
     if any(check not in {"install", "security"} for check in checks):
         raise ArgumentTypeError("expected install and/or security, separated by commas")
     return frozenset(checks)
+
+
+def _parse_kind(value: str) -> frozenset[str]:
+    kinds = [token.strip().lower() for token in value.split(",")]
+    if any(kind not in {"all", "major", "minor", "patch"} for kind in kinds):
+        raise ArgumentTypeError(
+            "expected all, major, minor, and/or patch, separated by commas"
+        )
+    return frozenset(kinds)
 
 
 class Application:
@@ -104,6 +114,12 @@ class Application:
         checks = set().union(*args.include)
         check_installability = "install" in checks
         check_security = "security" in checks
+        raw_kinds = set().union(*getattr(args, "kind", ()))
+        update_kinds: list[str] | None = (
+            None
+            if not raw_kinds or "all" in raw_kinds
+            else [kind for kind in ("major", "minor", "patch") if kind in raw_kinds]
+        )
         try:
             with self.output.update_progress(args.format == "table") as progress:
                 report = await self.get_update_report(
@@ -114,6 +130,7 @@ class Application:
                     include_dev=args.include_dev,
                     check_installability=check_installability,
                     check_security=check_security,
+                    update_kinds=update_kinds,
                     package=args.package if details else None,
                     fallback_network=not args.no_fallback_network,
                     progress=progress,
@@ -153,6 +170,7 @@ class Application:
         include_dev: bool = False,
         check_installability: bool = False,
         check_security: bool = False,
+        update_kinds: Sequence[str] | None = None,
         package: str | None = None,
         fallback_network: bool = True,
         progress: "ProgressCallback | None" = None,
@@ -178,6 +196,7 @@ class Application:
                 include_dev=include_dev,
                 check_installability=check_installability,
                 check_security=check_security,
+                update_kinds=update_kinds,
                 package=package,
                 fallback_network=fallback_network,
                 progress=progress,
@@ -413,9 +432,20 @@ class Application:
             "--modules", dest="update_scope", action="store_const", const="modules"
         )
         selection.add_argument(
+            "--themes", dest="update_scope", action="store_const", const="themes"
+        )
+        selection.add_argument(
             "--all", dest="update_scope", action="store_const", const="all"
         )
         updates.set_defaults(update_scope="all")
+        updates.add_argument(
+            "--kind",
+            action="append",
+            type=_parse_kind,
+            default=[],
+            metavar="KINDS",
+            help="Filter updates by kind: all, major, minor, and/or patch (comma-separated)",
+        )
         details = subparsers.add_parser(
             "module-status", help="Check locked Drupal packages in detail"
         )
