@@ -213,7 +213,33 @@ def load_inventory(directory: Path, include_dev: bool) -> list[LockedPackage]:
     return [core, *inventory]
 
 
-def _availability(current: str, latest: Any) -> Availability:
+def _dev_commit(version: str) -> str | None:
+    match = re.search(r"\s+([0-9a-fA-F]+)$", version.strip())
+    return match.group(1) if match else None
+
+
+def _normalize_dev_branch(version: str) -> str | None:
+    cleaned = re.sub(r"\s+[0-9a-fA-F]+$", "", version.strip())
+    if cleaned.startswith("dev-"):
+        return cleaned[4:]
+    if cleaned.endswith("-dev"):
+        return cleaned[:-4]
+    return None
+
+
+def _versions_match(locked: str, reported: Any) -> bool:
+    if not isinstance(reported, str):
+        return False
+    if locked == reported:
+        return True
+    locked_branch = _normalize_dev_branch(locked)
+    reported_branch = _normalize_dev_branch(reported)
+    return locked_branch is not None and locked_branch == reported_branch
+
+
+def _availability(
+    current: str, latest: Any, *, reported_version: str | None = None
+) -> Availability:
     unknown: Availability = {
         "status": "unknown",
         "available_version": None,
@@ -223,6 +249,24 @@ def _availability(current: str, latest: Any) -> Availability:
     }
     if not isinstance(latest, str) or not latest or latest.startswith("["):
         return unknown
+    if _normalize_dev_branch(current) is not None and _versions_match(current, latest):
+        cur_sha = _dev_commit(reported_version or current)
+        new_sha = _dev_commit(latest)
+        if cur_sha and new_sha and cur_sha.lower() != new_sha.lower():
+            return {
+                "status": "unknown",
+                "available_version": None,
+                "update_kind": "unknown",
+                "stability": "dev",
+                "reason": f"dev branch has newer commits ({cur_sha} -> {new_sha})",
+            }
+        return {
+            "status": "up_to_date",
+            "available_version": latest,
+            "update_kind": "unknown",
+            "stability": "dev",
+            "reason": None,
+        }
     try:
         old, new = Version(current), Version(latest)
     except InvalidVersion:
@@ -655,12 +699,17 @@ async def build_report(
             "security": _security("not_checked"),
         }
         entry = lookup.get(item.name)
-        if entry and entry.get("version") != item.version:
+        if entry and not _versions_match(item.version, entry.get("version")):
             row["availability"] = _failure(
-                "Composer reported a different locked version"
+                f"Composer reported a different locked version "
+                f"(locked {item.version}, reported {entry.get('version')})"
             )
         elif entry:
-            row["availability"] = _availability(item.version, entry.get("latest"))
+            row["availability"] = _availability(
+                item.version,
+                entry.get("latest"),
+                reported_version=entry.get("version"),
+            )
         if item.category == "core" and entry:
             for member in item.members:
                 companion = lookup.get(member.name)
@@ -674,9 +723,10 @@ async def build_report(
                         "Locked core package versions are inconsistent"
                     )
                     break
-                if companion.get("version") != member.version:
+                if not _versions_match(member.version, companion.get("version")):
                     row["availability"] = _failure(
-                        f"Composer reported a different locked version for {member.name}"
+                        f"Composer reported a different locked version for {member.name} "
+                        f"(locked {member.version}, reported {companion.get('version')})"
                     )
                     break
         rows.append(row)

@@ -986,3 +986,116 @@ async def test_update_kinds_keeps_non_matching_update_with_advisories_without_dr
     assert not any(call[0] == "update" for call in runner.calls)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_version", "latest", "expected_status"),
+    [
+        ("dev-1.x abc1234", "dev-1.x", "up_to_date"),
+        ("dev-1.x abc1234", "dev-1.x abc1234", "up_to_date"),
+        ("1.x-dev", "1.x-dev", "up_to_date"),
+        ("dev-1.x abc1234", "1.0.5", "unknown"),
+    ],
+)
+async def test_dev_branch_version_normalization_matches_composer_output(
+    update_project, reported_version, latest, expected_status
+):
+    lock = json.loads((update_project / "composer.lock").read_text())
+    for package in lock["packages"]:
+        if package["name"] == "drupal/example":
+            package["version"] = "dev-1.x"
+    (update_project / "composer.lock").write_text(json.dumps(lock))
+
+    payload = {
+        "locked": [
+            {
+                "name": "drupal/example",
+                "version": reported_version,
+                "latest": latest,
+            }
+        ]
+    }
+    report = await build_report(
+        update_project,
+        FakeRunner(responses={"outdated": result(json.dumps(payload))}),
+        scope="modules",
+    )
+    availability = report["results"][0]["availability"]
+    assert availability["status"] == expected_status
+    if expected_status == "up_to_date":
+        assert availability["stability"] == "dev"
+        assert availability["update_kind"] == "unknown"
+        assert availability["available_version"] == latest
+        assert report["status"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_genuine_dev_version_mismatch_reports_both_values(update_project):
+    lock = json.loads((update_project / "composer.lock").read_text())
+    for package in lock["packages"]:
+        if package["name"] == "drupal/example":
+            package["version"] = "dev-1.x"
+    (update_project / "composer.lock").write_text(json.dumps(lock))
+
+    payload = {
+        "locked": [
+            {
+                "name": "drupal/example",
+                "version": "dev-2.x",
+                "latest": "dev-2.x",
+            }
+        ]
+    }
+    report = await build_report(
+        update_project,
+        FakeRunner(responses={"outdated": result(json.dumps(payload))}),
+        scope="modules",
+    )
+    availability = report["results"][0]["availability"]
+    assert availability["status"] == "unknown"
+    assert "locked dev-1.x" in (availability["reason"] or "")
+    assert "reported dev-2.x" in (availability["reason"] or "")
+    assert report["status"] == "incomplete"
+
+
+@pytest.mark.asyncio
+async def test_dev_branch_differing_shas_and_non_string_reported_version(
+    update_project,
+):
+    lock = json.loads((update_project / "composer.lock").read_text())
+    for package in lock["packages"]:
+        if package["name"] == "drupal/example":
+            package["version"] = "dev-1.x"
+    (update_project / "composer.lock").write_text(json.dumps(lock))
+
+    differing_sha_payload = {
+        "locked": [
+            {
+                "name": "drupal/example",
+                "version": "dev-1.x abc1234",
+                "latest": "dev-1.x def5678",
+            }
+        ]
+    }
+    report = await build_report(
+        update_project,
+        FakeRunner(responses={"outdated": result(json.dumps(differing_sha_payload))}),
+        scope="modules",
+    )
+    availability = report["results"][0]["availability"]
+    assert availability["status"] == "unknown"
+    assert availability["available_version"] is None
+    assert availability["stability"] == "dev"
+    assert "abc1234 -> def5678" in (availability["reason"] or "")
+
+    non_string_payload = {
+        "locked": [{"name": "drupal/example", "version": None, "latest": "dev-1.x"}]
+    }
+    report_non_str = await build_report(
+        update_project,
+        FakeRunner(responses={"outdated": result(json.dumps(non_string_payload))}),
+        scope="modules",
+    )
+    assert report_non_str["results"][0]["availability"]["status"] == "unknown"
+    assert "reported None" in (
+        report_non_str["results"][0]["availability"]["reason"] or ""
+    )
